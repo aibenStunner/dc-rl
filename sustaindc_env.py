@@ -21,11 +21,15 @@ from utils.make_envs_pyenv import (make_bat_fwd_env, make_dc_pyeplus_env,
                                    make_ls_env)
 from utils.managers import (CI_Manager, PV_Manager, Time_Manager, Weather_Manager,
                             Workload_Manager)
+from utils.managers.weather_manager import WEATHER_CLOCKS
+from utils.managers.carbon_intensity_manager import resolve_ci_clock
 from utils.managers.pricing.contracts import PricingCharges
 from utils.managers.pricing.loader import load_pricing_config
 from utils.managers.pricing.manager import PriceManager
 from utils.utils_cf import get_energy_variables, get_init_day, obtain_paths
 from utils.managers.pricing.models.hydro_quebec import _MONTH_START_DAYS
+from envs.sourced_cooling_plant import COOLING_PLANT_DEFAULTS, resolve_cooling_plant
+from envs.electrical_losses import ELECTRICAL_DEFAULTS, resolve_electrical
 
 _REPO_ROOT = Path(__file__).resolve().parent
 
@@ -58,6 +62,15 @@ class EnvConfig(dict):
         # Capacity (MW) of the datacenter
         'datacenter_capacity_mw': 1,
         'facility_sizing': {'mode': 'legacy'},
+        # Chilled-water plant model. 'legacy' keeps the original HVAC terms;
+        # 'sourced' uses envs/sourced_cooling_plant.py (default off).
+        # server_airflow 'legacy' keeps the dc_config server fan curve;
+        # the ASHRAE options use envs/server_airflow.py (default off).
+        'cooling_plant': dict(COOLING_PLANT_DEFAULTS),
+        # Electrical distribution losses (UPS, PDU, wiring, switchgear,
+        # generator, lighting). 'none' keeps the meter at IT plus cooling;
+        # 'sourced' uses envs/electrical_losses.py (default off).
+        'electrical': dict(ELECTRICAL_DEFAULTS),
 
         # Sample each episode's start day from the whole year instead of a
         # +/-7 day window around `month`. Required for HQ's winter period
@@ -76,6 +89,18 @@ class EnvConfig(dict):
         # so irradiance and cooling temperature remain physically synchronized.
         'weather': {
             'randomize': True,
+            # EPW rows are hour-ending readings; 'hour_ending' aligns them
+            # with the Time_Manager clock, 'legacy' keeps the original grid.
+            'clock': 'legacy',
+        },
+
+        # Carbon-intensity rows are hourly averages stamped at the start of
+        # their UTC hour. 'utc_hour_beginning' maps them onto the local
+        # standard time of the weather file, whose offset must match
+        # utc_offset_hours; 'legacy' keeps the original grid.
+        'carbon': {
+            'clock': 'legacy',
+            'utc_offset_hours': None,
         },
 
         # Roof-constrained fixed-tilt PV. AC output first serves the facility
@@ -91,6 +116,28 @@ class EnvConfig(dict):
             'inverter_efficiency': 0.96,
             'temperature_model': 'close_mount_glass_glass',
             'export_policy': 'curtail',
+        },
+
+        # Workload actuator. 'legacy' is the original deferral/queue step.
+        # 'peak_limit' hands the workload step a side-effect-free dry run of
+        # the facility power (at this interval's cooling action), this
+        # interval's PV and an import cap max(running peak, peak_floor_kw), so
+        # deferral and queue service are sized against the cap. Rule 'peak_cap'
+        # replaces the workload agent with the no-training rule that defers
+        # only when the planned load would lift net import above that cap.
+        # peak_floor_kw is a declared planning assumption (kW), never inferred.
+        'workload': {
+            'mode': 'legacy',
+            'rule': 'agent',
+            'peak_floor_kw': None,
+            # peak_limit only: the workload agent also observes the month
+            # fraction, the main battery's SOC and the causal headroom
+            # theta - (planned noop power - PV), as a fraction of the rating.
+            'observe_peak_context': False,
+            # observe_peak_context only: allow a learned cooling agent. The
+            # headroom's dry run then reads the setpoint hold directly, the
+            # action the cooling base agent returns when cooling does not learn.
+            'peak_context_with_learned_cooling': False,
         },
 
         # Timezone shift
@@ -124,6 +171,10 @@ class EnvConfig(dict):
             # cooling act, seeing this interval's metered gross load
             # (SustainDC.begin_step must precede step).
             'observation_timing': 'previous',
+            # True: the battery also observes cos and sin of its position in
+            # the workload trace's 168-hour cycle, right after month_fraction
+            # (32 values instead of 30). False keeps the 30-value observation.
+            'observe_week_phase': False,
             'power_fraction': None,
             'duration_hours': None,
             'rated_power_mw': None,
@@ -176,13 +227,20 @@ class EnvConfig(dict):
         # merge onto their defaults so callers may override one parameter
         # without accidentally dropping the other physical assumption.
         for key, val in raw_config.items():
-            if key in {"battery", "weather", "pv", "reward", "facility_sizing"}:
+            if key in {"battery", "weather", "pv", "reward", "facility_sizing", "workload", "cooling_plant",
+                       "electrical", "carbon"}:
                 if not isinstance(val, dict):
                     raise ValueError(f"{key} must be a mapping")
                 if key == "reward" and val.get("mode") == "team_tariff_targeted_safeguards":
                     self[key] = _targeted_reward_defaults()
                 elif key == "reward" and val.get("mode") == "battery_tariff_delta":
                     self[key] = _battery_tariff_delta_reward_defaults()
+                elif key == "reward" and val.get("mode") == "workload_lockstep":
+                    self[key] = _workload_lockstep_reward_defaults()
+                elif key == "reward" and val.get("mode") == "cooling_lockstep":
+                    self[key] = _cooling_lockstep_reward_defaults()
+                elif key == "reward" and val.get("mode") == "trio_lockstep":
+                    self[key] = _trio_lockstep_reward_defaults()
                 unknown = set(val) - set(self[key])
                 if unknown:
                     raise ValueError(f"{key}.{min(unknown, key=repr)} is unknown")
@@ -216,6 +274,32 @@ def _battery_tariff_delta_reward_defaults():
     }
 
 
+def _workload_lockstep_reward_defaults():
+    # Rewards in dollars; one overdue task-step costs more than it can save.
+    return {
+        "mode": "workload_lockstep",
+        "scale": 0.01,
+        "overdue_weight": 10000.0,
+    }
+
+
+def _cooling_lockstep_reward_defaults():
+    # Rewards in dollars: $10 per clamped setpoint request and $1,000 per step
+    # with the cooling load above the plant's available capacity.
+    return {
+        "mode": "cooling_lockstep",
+        "scale": 0.01,
+        "overdue_weight": 10000.0,
+        "clamp_weight": 10.0,
+        "capacity_weight": 1000.0,
+    }
+
+
+def _trio_lockstep_reward_defaults():
+    # The cooling_lockstep terms and weights, paid to all three agents.
+    return dict(_cooling_lockstep_reward_defaults(), mode="trio_lockstep")
+
+
 def resolve_battery_sizing(config):
     """Resolve bus-side MW and cell-side MWh for the scaled BESS."""
     if config['facility_sizing']['mode'] == 'legacy':
@@ -232,13 +316,63 @@ def resolve_battery_sizing(config):
     return float(power), float(energy)
 
 
+def _validate_workload_config(config):
+    workload = config['workload']
+    mode, rule, floor = workload['mode'], workload['rule'], workload['peak_floor_kw']
+    if not isinstance(mode, str) or mode not in ('legacy', 'peak_limit'):
+        raise ValueError("workload.mode must be 'legacy' or 'peak_limit'")
+    if not isinstance(rule, str) or rule not in ('agent', 'peak_cap'):
+        raise ValueError("workload.rule must be 'agent' or 'peak_cap'")
+    if rule == 'peak_cap':
+        if mode != 'peak_limit':
+            raise ValueError("workload.rule 'peak_cap' requires workload.mode 'peak_limit'")
+        if 'agent_ls' in config['agents']:
+            raise ValueError(
+                "workload.rule 'peak_cap' replaces the workload agent; remove agent_ls from agents")
+    if floor is not None:
+        if isinstance(floor, bool) or not isinstance(floor, (int, float, np.integer, np.floating)) \
+                or not np.isfinite(float(floor)) or float(floor) < 0.0:
+            raise ValueError('workload.peak_floor_kw must be None or finite and non-negative')
+        if mode != 'peak_limit':
+            raise ValueError("workload.peak_floor_kw requires workload.mode 'peak_limit'")
+    observe = workload['observe_peak_context']
+    if not isinstance(observe, bool):
+        raise ValueError('workload.observe_peak_context must be a boolean')
+    learned_cooling = workload['peak_context_with_learned_cooling']
+    if not isinstance(learned_cooling, bool):
+        raise ValueError('workload.peak_context_with_learned_cooling must be a boolean')
+    if learned_cooling:
+        if not observe:
+            raise ValueError(
+                'workload.peak_context_with_learned_cooling requires workload.observe_peak_context')
+        if 'agent_dc' not in config['agents']:
+            raise ValueError(
+                'workload.peak_context_with_learned_cooling requires agent_dc in agents')
+    if observe:
+        if mode != 'peak_limit':
+            raise ValueError("workload.observe_peak_context requires workload.mode 'peak_limit'")
+        if 'agent_dc' in config['agents'] and not learned_cooling:
+            # The headroom's dry run uses the cooling action, known in advance
+            # only when the base HVAC agent holds it.
+            raise ValueError(
+                'workload.observe_peak_context requires the cooling hold (agent_dc not trained)')
+
+
 def _validate_env_config(config):
     sizing_mode = config['facility_sizing']['mode']
     if sizing_mode not in {'legacy', 'scaling'}:
         raise ValueError('facility_sizing.mode must be legacy or scaling')
+    resolve_cooling_plant(config['cooling_plant'])
+    resolve_electrical(config['electrical'])
+    clock = config['weather']['clock']
+    if type(clock) is not str or clock not in WEATHER_CLOCKS:
+        raise ValueError(f"weather.clock must be one of {WEATHER_CLOCKS}")
+    resolve_ci_clock(config['carbon']['clock'], config['carbon']['utc_offset_hours'])
     battery = config['battery']
     if not isinstance(battery['peak_charge_headroom'], bool):
         raise ValueError('battery.peak_charge_headroom must be a boolean')
+    if not isinstance(battery['observe_week_phase'], bool):
+        raise ValueError('battery.observe_week_phase must be a boolean')
     if not isinstance(battery['discharge_mode'], str) or \
             battery['discharge_mode'] not in ('fixed_rate', 'peak_limit'):
         raise ValueError("battery.discharge_mode must be 'fixed_rate' or 'peak_limit'")
@@ -254,6 +388,7 @@ def _validate_env_config(config):
             raise ValueError('battery.discharge_peak_floor_kw must be None or finite and non-negative')
         if battery['discharge_mode'] != 'peak_limit':
             raise ValueError("battery.discharge_peak_floor_kw requires discharge_mode 'peak_limit'")
+    _validate_workload_config(config)
     timing = battery['observation_timing']
     if not isinstance(timing, str) or timing not in ('previous', 'current'):
         raise ValueError("battery.observation_timing must be 'previous' or 'current'")
@@ -276,7 +411,8 @@ def _validate_env_config(config):
         if isinstance(value, bool) or not np.isfinite(float(value)) or float(value) <= 0:
             raise ValueError('datacenter_capacity_mw must be finite and positive')
     mode = config["reward"]["mode"]
-    if mode not in {"legacy", "team_tariff_targeted_safeguards", "battery_tariff_delta"}:
+    if mode not in {"legacy", "team_tariff_targeted_safeguards", "battery_tariff_delta",
+                    "workload_lockstep", "cooling_lockstep", "trio_lockstep"}:
         raise ValueError(f"reward.mode {mode!r} is unsupported")
     if config["episode_start_policy"] not in {"legacy_random", "valid_midnight", "calendar_month"}:
         raise ValueError("episode_start_policy must be legacy_random, valid_midnight or calendar_month")
@@ -305,6 +441,67 @@ def _validate_env_config(config):
             raise ValueError("battery_tariff_delta requires agents == ['agent_bat']")
         if config["episode_start_policy"] not in {"valid_midnight", "calendar_month"}:
             raise ValueError("battery_tariff_delta requires valid_midnight or calendar_month")
+        for key, value in config["reward"].items():
+            if key == "mode":
+                continue
+            if isinstance(value, bool) or not np.isfinite(float(value)) or float(value) < 0.0:
+                raise ValueError(f"reward.{key} must be finite and non-negative")
+        if config["reward"]["scale"] == 0.0:
+            raise ValueError("reward.scale must be positive")
+    if mode == "workload_lockstep":
+        # The workload agent learns beside a frozen battery actor; cooling is a
+        # fixed hold. The lockstep wrapper drives begin_step, so the battery
+        # must see this interval's load.
+        if not config["agents"] or list(config["agents"]) != ["agent_ls", "agent_bat"]:
+            raise ValueError("workload_lockstep requires agents == ['agent_ls', 'agent_bat']")
+        if config["episode_start_policy"] not in {"valid_midnight", "calendar_month"}:
+            raise ValueError("workload_lockstep requires valid_midnight or calendar_month")
+        if config["workload"]["mode"] != "peak_limit":
+            raise ValueError("workload_lockstep requires workload.mode 'peak_limit'")
+        if config["battery"]["observation_timing"] != "current":
+            raise ValueError("workload_lockstep requires battery.observation_timing 'current'")
+        for key, value in config["reward"].items():
+            if key == "mode":
+                continue
+            if isinstance(value, bool) or not np.isfinite(float(value)) or float(value) < 0.0:
+                raise ValueError(f"reward.{key} must be finite and non-negative")
+        if config["reward"]["scale"] == 0.0:
+            raise ValueError("reward.scale must be positive")
+    if mode == "cooling_lockstep":
+        # The cooling agent learns beside the in-environment workload rule and
+        # a frozen battery actor. The lockstep wrapper drives begin_step, so
+        # the battery must see this interval's load.
+        if not config["agents"] or list(config["agents"]) != ["agent_dc", "agent_bat"]:
+            raise ValueError("cooling_lockstep requires agents == ['agent_dc', 'agent_bat']")
+        if config["episode_start_policy"] not in {"valid_midnight", "calendar_month"}:
+            raise ValueError("cooling_lockstep requires valid_midnight or calendar_month")
+        if config["workload"]["mode"] != "peak_limit":
+            raise ValueError("cooling_lockstep requires workload.mode 'peak_limit'")
+        if config["workload"]["rule"] != "peak_cap":
+            raise ValueError("cooling_lockstep requires workload.rule 'peak_cap'")
+        if config["battery"]["observation_timing"] != "current":
+            raise ValueError("cooling_lockstep requires battery.observation_timing 'current'")
+        for key, value in config["reward"].items():
+            if key == "mode":
+                continue
+            if isinstance(value, bool) or not np.isfinite(float(value)) or float(value) < 0.0:
+                raise ValueError(f"reward.{key} must be finite and non-negative")
+        if config["reward"]["scale"] == 0.0:
+            raise ValueError("reward.scale must be positive")
+    if mode == "trio_lockstep":
+        # Workload, cooling and battery agents learn together on one team
+        # reward. The workload agent is present, so the workload rule is
+        # 'agent'. The lockstep wrapper drives begin_step, so the battery must
+        # see this interval's load.
+        if not config["agents"] or list(config["agents"]) != ["agent_ls", "agent_dc", "agent_bat"]:
+            raise ValueError(
+                "trio_lockstep requires agents == ['agent_ls', 'agent_dc', 'agent_bat']")
+        if config["episode_start_policy"] not in {"valid_midnight", "calendar_month"}:
+            raise ValueError("trio_lockstep requires valid_midnight or calendar_month")
+        if config["workload"]["mode"] != "peak_limit":
+            raise ValueError("trio_lockstep requires workload.mode 'peak_limit'")
+        if config["battery"]["observation_timing"] != "current":
+            raise ValueError("trio_lockstep requires battery.observation_timing 'current'")
         for key, value in config["reward"].items():
             if key == "mode":
                 continue
@@ -345,8 +542,13 @@ class SustainDC(gym.Env):
         
         self.max_bat_cap_Mw = env_config['max_bat_cap_Mw']
         self.battery_config = env_config['battery']
+        self.workload_config = env_config['workload']
+        self.observe_week_phase = self.battery_config['observe_week_phase']
+        self.observe_peak_context = self.workload_config['observe_peak_context']
         self._pending_ls_dc_actions = None
         self.facility_sizing = env_config['facility_sizing']
+        self.cooling_plant = env_config['cooling_plant']
+        self.electrical = env_config['electrical']
         self.battery_sizing = resolve_battery_sizing(env_config)
         self.reward_config = env_config['reward']
         self.episode_start_policy = env_config['episode_start_policy']
@@ -359,6 +561,7 @@ class SustainDC(gym.Env):
         self.dc_config_file = env_config['dc_config_file']
         self.timezone_shift = env_config['timezone_shift']
         self.weather_config = env_config['weather']
+        self.carbon_config = env_config['carbon']
         self.pv_config = env_config['pv']
         self.days_per_episode = env_config['days_per_episode']
         
@@ -401,7 +604,9 @@ class SustainDC(gym.Env):
                                   flexible_workload_ratio=self.flexible_load)
         self.dc_env, _ = make_dc_pyeplus_env(month=self.month + 1, location=dc_loc, max_bat_cap_Mw=self.max_bat_cap_Mw, use_ls_cpu_load=True,
                                              datacenter_capacity_mw=self.datacenter_capacity_mw, dc_config_file=self.dc_config_file, add_cpu_usage=False,
-                                             facility_sizing_mode=self.facility_sizing['mode'])
+                                             facility_sizing_mode=self.facility_sizing['mode'],
+                                             cooling_plant=self.cooling_plant,
+                                             electrical=self.electrical)
         battery_power, battery_energy = self.battery_sizing or (None, self.dc_env.ranges['max_battery_energy_Mwh'])
         self.bat_env = make_bat_fwd_env(month=self.month, max_bat_cap_Mwh=battery_energy,
                                         rated_power_mw=battery_power,
@@ -412,7 +617,8 @@ class SustainDC(gym.Env):
                                         round_trip_efficiency=self.battery_config['round_trip_efficiency'],
                                         degradation_cost_c_per_kwh=self.battery_config['degradation_cost_c_per_kwh'],
                                         initial_soc=self.battery_config['initial_soc'],
-                                        discharge_mode=self.battery_config['discharge_mode'])
+                                        discharge_mode=self.battery_config['discharge_mode'],
+                                        observe_week_phase=self.observe_week_phase)
 
         self.bat_env.dcload_max = self.dc_env.power_ub_kW / 4  # Assuming 15 minutes timestep. Kwh
         
@@ -431,7 +637,11 @@ class SustainDC(gym.Env):
         # Create the observation/action space if the agent is used for training.
         # Otherwise, create the base agent for the environment.
         if "agent_ls" in self.agents:
-            self.observation_space.append(self.ls_env.observation_space)
+            if self.observe_peak_context:
+                self.observation_space.append(spaces.Box(
+                    low=-2.0, high=2.0, shape=(self._LS_BASE_LEN + 3,), dtype=np.float32))
+            else:
+                self.observation_space.append(self.ls_env.observation_space)
             self.action_space.append(self.ls_env.action_space)
             flexible_load = self.flexible_load
         else:
@@ -457,7 +667,7 @@ class SustainDC(gym.Env):
         self.ranges_day = [max(0, self.init_day - 7), min(364, self.init_day + 7)]
         self.t_m = Time_Manager(self.init_day, timezone_shift=self.timezone_shift, days_per_episode=self.days_per_episode)
         self.workload_m = Workload_Manager(init_day=self.init_day, workload_filename=self.workload_file, timezone_shift=self.timezone_shift)
-        self.weather_m = Weather_Manager(init_day=self.init_day, location=wea_loc, filename=self.weather_file, timezone_shift=self.timezone_shift, randomize=self.weather_config['randomize'])
+        self.weather_m = Weather_Manager(init_day=self.init_day, location=wea_loc, filename=self.weather_file, timezone_shift=self.timezone_shift, randomize=self.weather_config['randomize'], clock=self.weather_config['clock'])
         self.pv_m = PV_Manager(
             epw_filename=wea_loc,
             datacenter_capacity_mw=self.datacenter_capacity_mw,
@@ -465,7 +675,13 @@ class SustainDC(gym.Env):
             init_day=self.init_day,
             **self.pv_config,
         )
-        self.ci_m = CI_Manager(init_day=self.init_day, location=ci_loc, filename=self.ci_file, future_steps=n_vars_ci, timezone_shift=self.timezone_shift)
+        self.ci_m = CI_Manager(init_day=self.init_day, location=ci_loc, filename=self.ci_file, future_steps=n_vars_ci, timezone_shift=self.timezone_shift,
+                               clock=self.carbon_config['clock'], utc_offset_hours=self.carbon_config['utc_offset_hours'])
+        if self.carbon_config['clock'] != 'legacy' and \
+                self.carbon_config['utc_offset_hours'] != self.weather_m.epw_utc_offset_hours:
+            raise ValueError(
+                f"carbon.utc_offset_hours {self.carbon_config['utc_offset_hours']!r} disagrees with the "
+                f"weather file's UTC offset {self.weather_m.epw_utc_offset_hours!r}")
         self.sample_whole_year = env_config.get('sample_whole_year', False)
         self.pricing_config = load_pricing_config(env_config, _REPO_ROOT)
         self.price_m = PriceManager.from_config(
@@ -617,6 +833,21 @@ class SustainDC(gym.Env):
         "billing_peak_ratio": OBS_PREFIX_LEN + 4,
         "month_fraction": OBS_PREFIX_LEN + 5,
     }
+    # Present only with battery.observe_week_phase; kept out of BAT_IDX so
+    # code that iterates BAT_IDX never meets a slot the 30-value form lacks.
+    BAT_WEEK_IDX = {
+        "week_phase_cos": OBS_PREFIX_LEN + 6,
+        "week_phase_sin": OBS_PREFIX_LEN + 7,
+    }
+
+    @staticmethod
+    def _week_phase_of(day_of_year, hour):
+        """cos and sin of the decision interval's position in the workload
+        trace's 168-hour cycle, each scaled to [0, 1]. The day wraps at 365
+        like the trace index, so day 365 is trace day 0."""
+        hours = (int(day_of_year) % 365 % 7) * 24.0 + float(hour)
+        angle = 2.0 * np.pi * hours / 168.0
+        return (float(np.cos(angle) * 0.5 + 0.5), float(np.sin(angle) * 0.5 + 0.5))
 
     @staticmethod
     def _month_fraction_of(day_of_year, hour):
@@ -708,9 +939,37 @@ class SustainDC(gym.Env):
                                         pv_features,
                                         price_features
                                     )))
-        if len(ls_state) != 40:
+        if self.observe_peak_context:
+            ls_state = np.hstack((ls_state, self._ls_peak_context_features()))
+        expected = self._LS_BASE_LEN + (3 if self.observe_peak_context else 0)
+        if len(ls_state) != expected:
             print(f'Error: {len(ls_state)}')
         return ls_state
+
+    _LS_BASE_LEN = 40
+
+    def _ls_peak_context_features(self):
+        """Month fraction, main SOC and causal headroom for the decision interval.
+
+        Built after every manager, the billing state, the clock and the workload
+        ledger describe the decision interval, and before its workload runs.
+        The headroom is theta - (planned noop power - PV) from the same context
+        and plan the peak_limit actuator uses, under the cooling hold. A learned
+        cooling agent has not acted yet, so the hold is read directly
+        (workload.peak_context_with_learned_cooling).
+        """
+        if 'agent_dc' in self.agents:
+            hold = np.int64(1)
+        else:
+            hold = self.base_agents['agent_dc'].act()
+        context = self._workload_peak_context(hold)
+        headroom_kw = context['theta_kw'] - (
+            self.ls_env.planned_noop_kw(context) - context['pv_kw'])
+        return np.array([
+            self._decision_month_fraction,
+            self.bat_env.get_battery_soc(),
+            headroom_kw / (self.datacenter_capacity_mw * 1000.0),
+        ], dtype=np.float32)
 
     def _create_dc_state(self, t_i, current_workload, next_workload, current_ci, ci_future, ci_past, current_out_temperature, next_out_temperature, pv_features, price_features):
         """
@@ -793,6 +1052,7 @@ class SustainDC(gym.Env):
                     ])
 
 
+        week_phase = (self._decision_week_phase,) if self.observe_week_phase else ()
         bat_state = np.float32(np.hstack((time_cos_sin,
                                           current_ci,
                                           ci_features,
@@ -802,6 +1062,7 @@ class SustainDC(gym.Env):
                                           self._facility_load_ratio(previous_facility_load_kw),
                                           self.price_m.state.running_peak_kw / (self.datacenter_capacity_mw * 1000.0),
                                           self._decision_month_fraction,
+                                          *week_phase,
                                           pv_features,
                                           price_features
                                         )))
@@ -879,6 +1140,7 @@ class SustainDC(gym.Env):
         self.current_hour = random_init_hour
         self._decision_month_fraction = self._month_fraction_of(
             random_init_day, random_init_hour)
+        self._decision_week_phase = self._week_phase_of(random_init_day, random_init_hour)
         if self.episode_start_policy == "calendar_month":
             month_index = _MONTH_START_DAYS.index(random_init_day)
             month_end = (*_MONTH_START_DAYS[1:], 365)[month_index]
@@ -893,6 +1155,12 @@ class SustainDC(gym.Env):
         ci_i, ci_i_future, ci_i_denorm = self.ci_m.reset(init_day=random_init_day, init_hour=random_init_hour)  # CI manager. ci_i -> CI in the current timestep.
         # Preserve model-neutral billing state across normal resets.
         self.price_m.reset(init_day=random_init_day, init_hour=random_init_hour)
+        # Pending winter overrun charge at the last reward, for the lockstep modes.
+        self._previous_pending_additional_c = (
+            self.price_m.get_pending_additional_c()
+            if self.reward_config["mode"] in {"workload_lockstep", "cooling_lockstep",
+                                              "trio_lockstep"} else 0.0
+        )
         if self._counterfactual_price_m is not None:
             self._counterfactual_price_m.reset(init_day=random_init_day, init_hour=random_init_hour)
 
@@ -1049,6 +1317,7 @@ class SustainDC(gym.Env):
 
         self.current_hour = hour
         self._decision_month_fraction = self._month_fraction_of(day, hour)
+        self._decision_week_phase = self._week_phase_of(day, hour)
 
         # Update environment states with new values from managers
         self._update_environments(workload, temp, wet_bulb, ci_i_denorm, ci_i_future, day, hour)
@@ -1162,6 +1431,14 @@ class SustainDC(gym.Env):
 
     def _perform_ls_dc_actions(self, action_dict):
         """Run the workload-shifting and cooling sub-environments for this interval."""
+        # The cooling action is resolved first and exactly once: the workload
+        # peak_limit actuator needs it for its dry run of the facility power.
+        if "agent_dc" in self.agents:
+            dc_action = action_dict["agent_dc"]
+        else:
+            dc_action = self.base_agents["agent_dc"].act()
+            print(f'Warning, using base agent for agent_dc: {dc_action}')
+
         # Load shifting agent
         if "agent_ls" in self.agents:
             action = action_dict["agent_ls"]
@@ -1170,16 +1447,39 @@ class SustainDC(gym.Env):
 
         # call step method of the load shifting environment with the action and the workload for the rest of the day
         workload_rest_day = self.workload_m.get_n_next_workloads(n=int((24 - self.current_hour) / 0.25))
-        self.ls_state, _, self.ls_terminated, self.ls_truncated, self.ls_info = self.ls_env.step(action, workload_rest_day)
+        peak_context = self._workload_peak_context(dc_action)
+        if peak_context is None:
+            self.ls_state, _, self.ls_terminated, self.ls_truncated, self.ls_info = self.ls_env.step(action, workload_rest_day)
+        else:
+            if self.workload_config['rule'] == 'peak_cap':
+                action = self.ls_env.peak_cap_action(peak_context)
+            self.ls_state, _, self.ls_terminated, self.ls_truncated, self.ls_info = self.ls_env.step(
+                action, workload_rest_day, peak_context=peak_context)
 
         # Data center agent
-        if "agent_dc" in self.agents:
-            action = action_dict["agent_dc"]
-        else:
-            action = self.base_agents["agent_dc"].act()
-            print(f'Warning, using base agent for agent_dc: {action}')
         self.dc_env.set_shifted_wklds(self.ls_info['ls_shifted_workload'])
-        self.dc_state, _, self.dc_terminated, self.dc_truncated, self.dc_info = self.dc_env.step(action)
+        self.dc_state, _, self.dc_terminated, self.dc_truncated, self.dc_info = self.dc_env.step(dc_action)
+
+    def _workload_peak_context(self, dc_action):
+        """What the workload peak_limit actuator needs this interval, or None when legacy.
+
+        The import cap is the billing running peak before this interval, held up
+        to the declared floor. Deferral is blocked in the last 97 intervals of
+        the episode so a deferred task can still be served before it ends.
+        """
+        if self.workload_config['mode'] != 'peak_limit':
+            return None
+        theta_kw = self.price_m.state.running_peak_kw
+        floor_kw = self.workload_config['peak_floor_kw']
+        if floor_kw is not None:
+            theta_kw = max(theta_kw, float(floor_kw))
+        remaining = self.t_m.total_timesteps - self.t_m.current_timestep
+        return {
+            'power_kw': lambda utilization: self.dc_env.peek_total_power_kw(dc_action, utilization),
+            'pv_kw': self.pv_m.get_current_ac_kwh() / self.bat_env.STEP_HOURS,
+            'theta_kw': theta_kw,
+            'defer_blocked': remaining <= 97,
+        }
 
     def _perform_battery_action(self, action_dict):
         """Dispatch the battery against the gross load metered for this interval."""
@@ -1228,7 +1528,9 @@ class SustainDC(gym.Env):
 
 
     def _terminal_soc_settlement(self, terminal):
-        if self.reward_config["mode"] not in {"team_tariff_targeted_safeguards", "battery_tariff_delta"}:
+        if self.reward_config["mode"] not in {"team_tariff_targeted_safeguards", "battery_tariff_delta",
+                                              "workload_lockstep", "cooling_lockstep",
+                                              "trio_lockstep"}:
             return {
                 "bat_terminal_soc_penalty_component": 0.0,
                 "bat_terminal_soc_start": self._episode_start_soc,
@@ -1375,6 +1677,31 @@ class SustainDC(gym.Env):
             rewards, components = reward_creator.team_tariff_targeted_safeguards(
                 params, self.reward_config
             )
+            params.update(components)
+            params.update({
+                "agent_ls_reward": rewards["agent_ls"],
+                "agent_dc_reward": rewards["agent_dc"],
+                "agent_bat_reward": rewards["agent_bat"],
+            })
+            return (
+                rewards["agent_ls"],
+                rewards["agent_dc"],
+                rewards["agent_bat"],
+            )
+
+        if self.reward_config["mode"] in {"workload_lockstep", "cooling_lockstep", "trio_lockstep"}:
+            # Read after this step's billing and any terminal settlement, so
+            # the pending charge is zero once the open day has settled.
+            pending = self.price_m.get_pending_additional_c()
+            params["pending_additional_c"] = pending
+            params["previous_pending_additional_c"] = self._previous_pending_additional_c
+            reward_fn = {
+                "workload_lockstep": reward_creator.workload_lockstep,
+                "cooling_lockstep": reward_creator.cooling_lockstep,
+                "trio_lockstep": reward_creator.trio_lockstep,
+            }[self.reward_config["mode"]]
+            rewards, components = reward_fn(params, self.reward_config)
+            self._previous_pending_additional_c = pending
             params.update(components)
             params.update({
                 "agent_ls_reward": rewards["agent_ls"],

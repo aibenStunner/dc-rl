@@ -216,6 +216,8 @@ def test_runner_uses_fixed_validation_instead_of_legacy_checkpoint_selection():
         "render": {"use_render": False},
     }
     runner.fixed_validation_enabled = True
+    # __init__ always sets this; 0 means no critic-only warm-up, so every update is a candidate update.
+    runner.actor_warmup_updates = 0
     runner.actor_buffer = []
     runner.critic_buffer = None
     runner.logger = Logger()
@@ -487,6 +489,103 @@ def test_validator_forwards_fixed_reset_and_accepts_exact_final_done():
     assert FakeEnv.instance.reset_calls == [(102, {"init_day": 0, "init_hour": 0})]
     assert result.cases[0]["steps"] == 2
     assert result.aggregate["grid_peak_kw"] == 20.0
+
+
+def _validated(final_info, cases=(ValidationCase("test", 0),)):
+    with patch.object(fixed_validation, "HARLSustainDCEnv", _two_step_month_env(final_info)), \
+         patch.object(fixed_validation, "month_steps", return_value=2):
+        return fixed_validation.validate_fixed_months(
+            env_args={}, actors=[_ConstantActor()] * 3, recurrent_n=1,
+            rnn_hidden_size=1, seed=1, event=1, cases=cases,
+        )
+
+
+_BACKLOG = "episode/service/terminal_backlog_tasks"
+
+
+def test_terminal_backlog_gate_rejects_a_queue_left_at_the_end_of_the_month():
+    rules = {"require_zero_terminal_backlog": True}
+    assert eligible(_result(**{_BACKLOG: 0.0}), rules)
+    assert not eligible(_result(**{_BACKLOG: 1.0}), rules)
+
+
+def test_terminal_backlog_gate_is_off_unless_the_rules_require_it():
+    for rules in ({}, {"require_zero_terminal_backlog": False}):
+        assert eligible(_result(**{_BACKLOG: 5.0}), rules)
+
+
+def test_terminal_backlog_gate_does_not_pass_without_evidence():
+    rules = {"require_zero_terminal_backlog": True}
+    assert not eligible(_result(), rules)
+    assert not eligible(_result(**{_BACKLOG: float("nan")}), rules)
+    assert not eligible(_result(**{_BACKLOG: float("inf")}), rules)
+
+
+def test_terminal_backlog_gate_adds_to_the_four_existing_gates():
+    rules = {"require_zero_terminal_backlog": True, "require_zero_overdue_steps": True}
+    assert not eligible(_result(**{_BACKLOG: 0.0, "episode/service/overdue_steps": 1.0}), rules)
+    assert not eligible(_result(**{_BACKLOG: 2.0, "episode/service/overdue_steps": 0.0}), rules)
+    assert eligible(_result(**{_BACKLOG: 0.0, "episode/service/overdue_steps": 0.0}), rules)
+
+
+def test_validator_reports_the_queue_left_after_the_last_step_of_each_month():
+    result = _validated({"ls_tasks_in_queue": 3.0},
+                        cases=(ValidationCase("first", 0), ValidationCase("second", 0)))
+    for case in result.cases:
+        assert case["summary"][_BACKLOG] == 3.0
+    assert result.aggregate[_BACKLOG] == 6.0
+
+
+def test_validator_reports_an_empty_queue_as_zero_not_as_missing():
+    result = _validated({"ls_tasks_in_queue": 0.0})
+    assert result.cases[0]["summary"][_BACKLOG] == 0.0
+    assert result.aggregate[_BACKLOG] == 0.0
+    assert eligible(result, {"require_zero_terminal_backlog": True})
+
+
+def test_validator_leaves_the_backlog_out_when_the_environment_reports_no_queue():
+    result = _validated({})
+    assert _BACKLOG not in result.cases[0]["summary"]
+    assert _BACKLOG not in result.aggregate
+    assert eligible(result, {})
+    assert not eligible(result, {"require_zero_terminal_backlog": True})
+
+
+def test_validator_keeps_the_backlog_out_of_the_aggregate_when_any_month_lacks_it():
+    # One month without a reading must not be summed as zero.
+    class Env:
+        instances = 0
+
+        def __init__(self, env_args):
+            Env.instances += 1
+            self.reports_queue = Env.instances == 1
+            self.steps = 0
+
+        def reset(self, *, seed, options):
+            return [np.array([0.0])] * 3, None, [np.array([1.0])] * 3
+
+        def step(self, actions):
+            self.steps += 1
+            done = self.steps == 2
+            info = {"bat_grid_import_kwh": 5.0, "total_price_cost_this_step_c": 2.0,
+                    "bat_terminal_soc_restore_grid_kwh": 0.0,
+                    "_harl_terminated": False, "_harl_truncated": done}
+            if done and self.reports_queue:
+                info["ls_tasks_in_queue"] = 4.0
+            return [np.array([0.0])] * 3, None, [[0.0]] * 3, [done] * 3, [info] * 3, [np.array([1.0])] * 3
+
+        def close(self):
+            pass
+
+    with patch.object(fixed_validation, "HARLSustainDCEnv", Env), \
+         patch.object(fixed_validation, "month_steps", return_value=2):
+        result = fixed_validation.validate_fixed_months(
+            env_args={}, actors=[_ConstantActor()] * 3, recurrent_n=1, rnn_hidden_size=1,
+            seed=1, event=1, cases=(ValidationCase("first", 0), ValidationCase("second", 0)))
+    assert result.cases[0]["summary"][_BACKLOG] == 4.0
+    assert _BACKLOG not in result.cases[1]["summary"]
+    assert _BACKLOG not in result.aggregate
+    assert not eligible(result, {"require_zero_terminal_backlog": True})
 
 
 if __name__ == "__main__":

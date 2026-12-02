@@ -46,13 +46,21 @@ def get_shape_from_act_space(act_space):
     return act_shape
 
 
+def _sustaindc_env(env_args):
+    """The SustainDC environment for env_args: lockstep when the block is present."""
+    if 'lockstep' in env_args:
+        from harl.envs.sustaindc.lockstep import make_lockstep_env
+        return make_lockstep_env(env_args)
+    from harl.envs.sustaindc.harlsustaindc_env import HARLSustainDCEnv
+    return HARLSustainDCEnv(env_args)
+
+
 def make_train_env(env_name, seed, n_threads, env_args):
     """Make env for training."""
 
     def get_env_fn(rank):
         def init_env():
             if env_name == 'sustaindc':
-                from harl.envs.sustaindc.harlsustaindc_env import HARLSustainDCEnv
                 if 'month' in env_args:
                         env_args['month'] = env_args['month']
                 elif rank < 12:
@@ -60,7 +68,7 @@ def make_train_env(env_name, seed, n_threads, env_args):
                 else:
                     # 33% June (5), 33% July (6), 33% August (7)
                     env_args['month'] = rank % 3 + 5
-                env = HARLSustainDCEnv(env_args)
+                env = _sustaindc_env(env_args)
             else:
                 print("Can not support the " + env_name + "environment.")
                 raise NotImplementedError
@@ -80,7 +88,6 @@ def make_eval_env(env_name, seed, n_threads, env_args):
     def get_env_fn(rank):
         def init_env():
             if env_name == 'sustaindc':
-                from harl.envs.sustaindc.harlsustaindc_env import HARLSustainDCEnv
                 if 'month' in env_args:
                     env_args['month'] = env_args['month']
                 elif rank < 12:
@@ -88,7 +95,7 @@ def make_eval_env(env_name, seed, n_threads, env_args):
                 else:
                     # 33% June (5), 33% July (6), 33% August (7)
                     env_args['month'] = rank % 3 + 5
-                env = HARLSustainDCEnv(env_args)
+                env = _sustaindc_env(env_args)
             else:
                 print("Can not support the " + env_name + "environment.")
                 raise NotImplementedError
@@ -112,6 +119,8 @@ def make_render_env(env_name, seed, env_args):
     
     if env_name == 'sustaindc':
         from harl.envs.sustaindc.harlsustaindc_env import HARLSustainDCEnv
+        if 'lockstep' in env_args:
+            raise NotImplementedError('lockstep environments have no render path')
         if 'month' in env_args:
             env_args['month'] = env_args['month']
         elif rank < 12:

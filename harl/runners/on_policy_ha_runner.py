@@ -8,9 +8,15 @@ from harl.runners.on_policy_base_runner import OnPolicyBaseRunner
 class OnPolicyHARunner(OnPolicyBaseRunner):
     """Runner for on-policy HA algorithms."""
 
+    # train() skips every actor update while in_actor_warmup() holds.
+    supports_actor_warmup = True
+
     def train(self):
         """Train the model."""
-        actor_train_infos = []
+        # One entry per agent, indexed by agent_id, which is how the loggers read
+        # it. An agent not updated this call, as in a critic-only warm-up update,
+        # reports an empty dict.
+        actor_train_infos = [{} for _ in range(self.num_agents)]
 
         # factor is used for considering updates made by previous agents
         factor = np.ones(
@@ -44,7 +50,9 @@ class OnPolicyHARunner(OnPolicyBaseRunner):
             std_advantages = np.nanstd(advantages_copy)
             advantages = (advantages - mean_advantages) / (std_advantages + 1e-5)
 
-        if self.fixed_order:
+        if self.in_actor_warmup():
+            agent_order = []  # critic-only update: every actor stays where it is
+        elif self.fixed_order:
             agent_order = list(range(self.num_agents))
         else:
             agent_order = list(torch.randperm(self.num_agents).numpy())
@@ -122,7 +130,7 @@ class OnPolicyHARunner(OnPolicyBaseRunner):
                     1,
                 )
             )
-            actor_train_infos.append(actor_train_info)
+            actor_train_infos[agent_id] = actor_train_info
 
         # update critic
         critic_train_info = self.critic.train(self.critic_buffer, self.value_normalizer)

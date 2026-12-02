@@ -19,8 +19,14 @@ from ..contracts import (
 _MONTH_START_DAYS = (0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334)
 _ALLOWED_KEYS = {"schema_version", "model", "metadata", "selection", "rates"}
 _RATE_NAMES = ("rate_m", "rate_l", "new_dc_rate")
-_ALLOWED_OPTIONS = {"tariff", "demand_floor_kw"}
+_ALLOWED_OPTIONS = {"tariff", "demand_floor_kw", "optimization_cap_basis"}
 _ALLOWED_TARIFFS = ("auto",) + _RATE_NAMES
+# Monthly limit on Rate L winter daily optimization charges. Article 5.6 of
+# the 2026 rates applies the monthly rate to the billing demand above the
+# daily threshold ("billing_overrun"). "contract_power" multiplies it by the
+# whole contract power; it is the earlier behavior and remains the default.
+_CAP_BASES = ("contract_power", "billing_overrun")
+_DEFAULT_CAP_BASIS = "contract_power"
 _COMMON_RATE_FIELDS = {"approved", "approximate", "citation"}
 _RATE_ALLOWED_FIELDS = {
     "rate_m": _COMMON_RATE_FIELDS | {
@@ -228,6 +234,13 @@ def validate_options(options: Mapping[str, object]) -> None:
         )
     if "demand_floor_kw" in options:
         _finite_nonnegative(options["demand_floor_kw"], "pricing.options.demand_floor_kw")
+    if "optimization_cap_basis" in options:
+        basis = options["optimization_cap_basis"]
+        if not isinstance(basis, str) or basis not in _CAP_BASES:
+            raise ValueError(
+                "pricing.options.optimization_cap_basis must be one of "
+                + ", ".join(_CAP_BASES)
+            )
 
 
 def _validate_reading(reading: MeterReading) -> None:
@@ -317,6 +330,21 @@ class HydroQuebecPricingModel:
             return max(rate["energy_tier1_c_per_kwh"], rate["energy_tier2_c_per_kwh"])
         return rate["energy_price_c_per_kwh"]
 
+    def _billing_overrun_total_c(self, state: PricingState, uncapped_c: float,
+                                 billing_peak_kw: float) -> float:
+        """Article 5.6 month total: daily charges limited by the billing cap.
+
+        The cap is the monthly rate on the billing demand above 110 % of
+        contract power. Billing demand only rises within a month, so this
+        total never falls and its increments are the per-day charges.
+        """
+        rate = self._rate(state)
+        threshold_kw = (rate["optimization_overrun_fraction"]
+                        * state.model_state["contract_power_kw"])
+        cap_c = (rate["optimization_charge_cap_c_per_kw_month"]
+                 * max(0.0, billing_peak_kw - threshold_kw))
+        return min(uncapped_c, cap_c)
+
     def _settle_pending_day(self, state: PricingState) -> float:
         if state.model_state["tariff"] != "rate_l":
             return 0.0
@@ -338,6 +366,15 @@ class HydroQuebecPricingModel:
             0.0,
             day_peak - rate["optimization_overrun_fraction"] * contract_power_kw,
         )
+        if state.model_state["optimization_cap_basis"] == "billing_overrun":
+            state.model_state["month_optimization_uncapped_c"] += (
+                overrun_kw * rate["optimization_charge_c_per_kw_day"])
+            total = self._billing_overrun_total_c(
+                state, state.model_state["month_optimization_uncapped_c"],
+                state.running_peak_kw)
+            charge = max(0.0, total - state.model_state["month_optimization_charge_c"])
+            state.model_state["month_optimization_charge_c"] += charge
+            return charge
         if overrun_kw <= 0.0:
             return 0.0
         charge = overrun_kw * rate["optimization_charge_c_per_kw_day"]
@@ -388,6 +425,40 @@ class HydroQuebecPricingModel:
 
     def settle_pending_period(self, *, state: PricingState) -> PricingCharges:
         return self.settle_pending_day(state=state)
+
+    def pending_additional_c(self, *, state: PricingState) -> float:
+        """Charge that settling the open billing day now would add, in cents.
+
+        Mirrors ``_settle_pending_day`` without changing any state. Zero when
+        no winter Rate L day is open, below the daily threshold, or once the
+        month's optimization charge has reached its cap.
+        """
+        if "tariff" not in state.model_state:
+            raise ValueError("model must be reset before pending_additional_c")
+        model_state = state.model_state
+        if (model_state["tariff"] != "rate_l" or model_state["pending_day_key"] is None
+                or not model_state["pending_day_is_winter"]):
+            return 0.0
+        rate = self._rate(state)
+        contract_power_kw = model_state["contract_power_kw"]
+        overrun_kw = max(
+            0.0,
+            model_state["day_peak_kw"]
+            - rate["optimization_overrun_fraction"] * contract_power_kw,
+        )
+        if model_state["optimization_cap_basis"] == "billing_overrun":
+            total = self._billing_overrun_total_c(
+                state,
+                model_state["month_optimization_uncapped_c"]
+                + overrun_kw * rate["optimization_charge_c_per_kw_day"],
+                state.running_peak_kw)
+            return max(0.0, total - model_state["month_optimization_charge_c"])
+        if overrun_kw <= 0.0:
+            return 0.0
+        charge = overrun_kw * rate["optimization_charge_c_per_kw_day"]
+        cap = rate["optimization_charge_cap_c_per_kw_month"] * contract_power_kw
+        room = max(0.0, cap - model_state["month_optimization_charge_c"])
+        return min(charge, room)
 
     def reset(
         self,
@@ -441,6 +512,9 @@ class HydroQuebecPricingModel:
             "pending_day_is_winter": False,
             "pending_day_started_at_midnight": False,
             "month_optimization_charge_c": 0.0,
+            "month_optimization_uncapped_c": 0.0,
+            "optimization_cap_basis": options.get("optimization_cap_basis",
+                                                  _DEFAULT_CAP_BASIS),
             "month_key": list(self._month_key(clock.day_of_year)),
             "demand_floor_charged": False,
         })
@@ -474,6 +548,7 @@ class HydroQuebecPricingModel:
             )
             state.model_state["ending_peak_kw"] = state.running_peak_kw
             state.model_state["month_optimization_charge_c"] = 0.0
+            state.model_state["month_optimization_uncapped_c"] = 0.0
             state.model_state["month_key"] = month_key
             state.model_state["demand_floor_charged"] = False
         is_winter = self._winter_day(clock.day_of_year)
@@ -539,8 +614,12 @@ class HydroQuebecPricingModel:
         the interval would see: the running peak, or the next month's opening
         peak at a month change. Winter Rate L lowers it to the larger of
         110 % of contract power and today's peak so far, unless the month's
-        settled optimization charge plus today's pending overrun already
-        reaches the monthly cap, after which extra overrun is free. A new
+        optimization charges plus today's pending overrun already reach the
+        monthly cap, after which extra overrun up to the billing peak is free.
+        Under the "contract_power" cap basis the charges are the settled,
+        capped amount and the cap is the monthly rate times contract power.
+        Under "billing_overrun" they are the uncapped sum of daily charges and
+        the cap is the monthly rate times the billing peak's overrun. A new
         winter peak may still raise later months' ratchet; carry state is
         outside this interval's bill and is ignored here.
         """
@@ -564,17 +643,25 @@ class HydroQuebecPricingModel:
 
         contract_power_kw = model_state["contract_power_kw"]
         threshold_kw = rate["optimization_overrun_fraction"] * contract_power_kw
+        billing_basis = model_state["optimization_cap_basis"] == "billing_overrun"
         day_peak_kw = 0.0
         projected_c = 0.0
         if not new_month:
-            projected_c = model_state["month_optimization_charge_c"]
+            projected_c = model_state["month_optimization_uncapped_c" if billing_basis
+                                      else "month_optimization_charge_c"]
             if (model_state["pending_day_key"] is not None
                     and model_state["pending_day_is_winter"]):
                 projected_c += (max(0.0, model_state["day_peak_kw"] - threshold_kw)
                                 * rate["optimization_charge_c_per_kw_day"])
             if model_state["pending_day_key"] == clock.day_of_year % 365:
                 day_peak_kw = model_state["day_peak_kw"]
-        cap_c = rate["optimization_charge_cap_c_per_kw_month"] * contract_power_kw
+        if billing_basis:
+            # Daily charges past the billing cap are free only up to the
+            # billing peak; a higher peak raises the cap and the demand charge.
+            cap_c = (rate["optimization_charge_cap_c_per_kw_month"]
+                     * max(0.0, billing_peak - threshold_kw))
+        else:
+            cap_c = rate["optimization_charge_cap_c_per_kw_month"] * contract_power_kw
         if projected_c >= cap_c:
             return float(billing_peak)
         return float(min(billing_peak, max(day_peak_kw, threshold_kw)))

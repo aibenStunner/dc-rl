@@ -561,5 +561,36 @@ def test_trace_row_retains_terminal_backlog_and_requested_dispatch():
     assert row["battery/bat_delivered_bus_power_mw"] == -0.1
 
 
+_PEAK_LIMIT_KEYS = (
+    "ls_peak_limit_requested_action", "ls_peak_limit_delivered_action",
+    "ls_peak_limit_deferred", "ls_peak_limit_drained", "ls_peak_limit_swapped",
+    "ls_peak_limit_guard_served", "ls_peak_limit_guard_forced", "ls_peak_limit_blocked",
+)
+
+
+def test_trace_row_retains_every_peak_limit_workload_decision():
+    info = {key: float(index) for index, key in enumerate(_PEAK_LIMIT_KEYS, start=1)}
+    row = build_trace_row(info=info, actions=[1, 1, 1], run_metadata={},
+                          terminal=False, truncated=False)
+    for index, key in enumerate(_PEAK_LIMIT_KEYS, start=1):
+        assert row[f"workload/{key}"] == float(index), key
+
+
+def test_trace_row_has_no_peak_limit_columns_for_a_legacy_workload():
+    row = build_trace_row(info={"ls_action": 1, "ls_tasks_in_queue": 2}, actions=[1, 1, 1],
+                          run_metadata={}, terminal=False, truncated=False)
+    assert not [key for key in row if "peak_limit" in key]
+
+
+def test_metric_snapshot_is_unchanged_by_peak_limit_info_keys():
+    # The accumulator ignores the peak-limit decision keys, so legacy snapshots and the
+    # missing-key diagnostic stay exactly as they were.
+    plain, with_keys = FacilityMetricAccumulator("episode"), FacilityMetricAccumulator("episode")
+    info = {"bat_SOC": 0.5, "ls_tasks_in_queue": 2, "total_price_cost_this_step_c": 3.0}
+    plain.add(dict(info))
+    with_keys.add({**info, **{key: 1.0 for key in _PEAK_LIMIT_KEYS}})
+    assert plain.snapshot() == with_keys.snapshot()
+
+
 if __name__ == "__main__":
     sys.exit(1 if run_module_tests(globals()) else 0)

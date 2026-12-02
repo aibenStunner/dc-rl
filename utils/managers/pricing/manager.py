@@ -257,6 +257,31 @@ class PriceManager:
             )
         return _finite_nonnegative_numeric(result, "charge_import_limit_kw")
 
+    def get_pending_additional_c(self) -> float:
+        """Additional charge the open billing period would settle now, in cents,
+        from the model's optional `pending_additional_c`. Models without it
+        report 0.0. Billing state is never changed.
+        """
+        self._require_reset()
+        method = getattr(self.model, "pending_additional_c", None)
+        if method is None:
+            return 0.0
+        state_before = _snapshot_state(self.state)
+        try:
+            result = method(state=self.state)
+            _validate_model_state(self.state)
+        except Exception:
+            _restore_state(self.state, state_before)
+            raise
+        if (self.state.billing_period_energy_kwh != state_before.billing_period_energy_kwh
+                or self.state.running_peak_kw != state_before.running_peak_kw
+                or self.state.model_state != state_before.model_state):
+            _restore_state(self.state, state_before)
+            raise ValueError(
+                "pricing model pending_additional_c() must not mutate billing state"
+            )
+        return _finite_nonnegative_numeric(result, "pending_additional_c")
+
     def get_current_price(self) -> float:
         return self._require_observation().normalized_price
 

@@ -6,6 +6,9 @@ from collections import deque
 
 
 class CarbonLoadEnv(gym.Env):
+    # Age in hours at which the peak_limit deadline guard serves a queued task.
+    DEADLINE_HOURS = 24.0
+
     def __init__(
         self,
         env_config = {},
@@ -171,7 +174,7 @@ class CarbonLoadEnv(gym.Env):
         return state, info
 
 
-    def step(self, action, workload_rest_day=0):
+    def step(self, action, workload_rest_day=0, peak_context=None):
         """
         Makes an environment step in `CarbonLoadEnv`.
 
@@ -186,8 +189,13 @@ class CarbonLoadEnv(gym.Env):
             reward (float): Reward value.
             done (bool): A boolean signaling if the episode has ended.
             info (dict): A dictionary containing additional information about the environment state.
+
+        `peak_context` (dict or None) switches on the peak_limit actuator for this
+        step; None keeps the original behavior exactly. See `_step_peak_limit`.
         """
-        
+        if peak_context is not None:
+            return self._step_peak_limit(action, peak_context)
+
         # self.current_hour += 0.25
         enforced = 0
 
@@ -270,13 +278,18 @@ class CarbonLoadEnv(gym.Env):
             self.current_utilization = (shiftable_tasks + overdue_tasks_to_process) / 100
 
         self.global_total_steps += 1
-        
+        if not self.initialize_queue_at_reset: # That means that we are on eval mode
+            self.current_utilization += non_shiftable_tasks / 100
+
+        return self._finish_step(action, tasks_dropped, actual_tasks_to_process,
+                                 overdue_penalty, enforced)
+
+    def _finish_step(self, action, tasks_dropped, tasks_processed, overdue_penalty,
+                     enforced, extra_info=None):
+        """Build the state vector and info dict from the queue after a step."""
         original_workload = self.workload
         tasks_in_queue = len(self.tasks_queue)
 
-        if not self.initialize_queue_at_reset: # That means that we are on eval mode
-            self.current_utilization += non_shiftable_tasks / 100
-            
         reward = 0 
         
         # Calculate the age of each task in the queue
@@ -301,13 +314,15 @@ class CarbonLoadEnv(gym.Env):
                 'ls_norm_tasks_in_queue': tasks_in_queue/self.queue_max_len,
                 'ls_tasks_dropped': tasks_dropped,
                 'ls_current_hour': self.current_hour,
-                'ls_tasks_processed': actual_tasks_to_process,
+                'ls_tasks_processed': tasks_processed,
                 'ls_enforced': enforced,
                 'ls_oldest_task_age': oldest_task_age/24,
                 'ls_average_task_age': average_task_age/24,
                 'ls_overdue_penalty': overdue_penalty,
                 'ls_computed_tasks': round(self.current_utilization * 100),
                 'ls_task_age_histogram': task_age_histogram,}
+        if extra_info:
+            info.update(extra_info)
 
 
 
@@ -324,7 +339,127 @@ class CarbonLoadEnv(gym.Env):
                                        task_age_histogram])), dtype=np.float32)
         
         return state, reward, done, truncated, info 
-        
+
+    def _utilization(self, non_shiftable_tasks, shiftable_run, queue_served):
+        """Utilization of an interval that runs and serves the given task counts."""
+        utilization = (shiftable_run + queue_served) / 100
+        if not self.initialize_queue_at_reset:
+            utilization += non_shiftable_tasks / 100
+        return utilization
+
+    def _peak_limit_plan(self, peak_context):
+        """The interval's arrivals and deadline-guard plan, without touching the ledger.
+
+        Shared by the actuator and the peak-cap rule so both judge the same plan.
+        Returns (non_shiftable, shiftable, overdue_penalty, blocked, spare,
+        guard_direct, swapped, served_due, run, waiting).
+        """
+        non_shiftable = int(math.ceil(self.workload * self.non_shiftable_tasks_percentage * 100))
+        shiftable = int(math.floor(self.workload * self.shiftable_tasks_percentage * 100))
+        ages = [(self.current_day - task['day']) * 24 + (self.current_hour - task['hour'])
+                for task in self.tasks_queue]
+        overdue_penalty = sum(1 for age in ages if age > 24)
+        due = sum(1 for age in ages if age >= self.DEADLINE_HOURS)
+
+        blocked = bool(peak_context['defer_blocked'])
+        spare = max(0, 90 - (non_shiftable + shiftable))
+        guard_direct = min(due, spare)
+        swapped = 0 if blocked else min(shiftable, due - guard_direct)
+        served_due = guard_direct + swapped
+        run = shiftable - swapped
+        waiting = len(self.tasks_queue) - served_due
+        return (non_shiftable, shiftable, overdue_penalty, blocked, spare,
+                guard_direct, swapped, served_due, run, waiting)
+
+    def planned_noop_kw(self, peak_context):
+        """Facility power (kW) of the planned interval run as scheduled.
+
+        The plan is this interval's arrivals after the deadline guard. Reads the
+        ledger and the context; changes neither.
+        """
+        (non_shiftable, _, _, _, _, _, _, served_due, run, _) = \
+            self._peak_limit_plan(peak_context)
+        return peak_context['power_kw'](self._utilization(non_shiftable, run, served_due))
+
+    def peak_cap_action(self, peak_context):
+        """The no-training peak-cap rule: 0 defer, 2 drain or 1 run as scheduled.
+
+        If the planned interval (this interval's arrivals after the deadline guard,
+        run as scheduled) would import more than the cap, request a deferral, unless
+        deferral is blocked. Otherwise request a drain while any task waits, and run
+        as scheduled when none does. The actuator then sizes the deferral or drain
+        against the cap. Reads the ledger and the context; changes neither.
+        """
+        planned_kw = self.planned_noop_kw(peak_context)
+        if planned_kw - peak_context['pv_kw'] > peak_context['theta_kw'] \
+                and not bool(peak_context['defer_blocked']):
+            return 0
+        if len(self.tasks_queue) > 0:
+            return 2
+        return 1
+
+    def _step_peak_limit(self, action, peak_context):
+        """Step with the peak_limit actuator.
+
+        `peak_context` carries `power_kw(utilization)` (a side-effect-free facility
+        power for a candidate utilization), `pv_kw` (this interval's PV output),
+        `theta_kw` (the import cap) and `defer_blocked` (no deferral or swap).
+
+        1. Deadline guard: tasks aged 24.0 h or more are served first, oldest first,
+           ignoring the cap. If spare capacity is short, the shortfall is met by a
+           swap: as many current shiftable tasks are deferred, one for one, as due
+           tasks are served, so the load is unchanged. A swap is a deferral and is
+           blocked with them.
+        2. Action 0 defers the smallest number of the remaining shiftable tasks that
+           meets the cap, or all it may if none does, never beyond the free queue
+           slots. Action 2 serves the largest number of queued tasks, within spare
+           capacity, that meets the cap, or none. Action 1 runs as scheduled.
+        The queue is never over-filled, so no task is dropped.
+        """
+        (non_shiftable, shiftable, overdue_penalty, blocked, spare, guard_direct,
+         swapped, served_due, run, waiting) = self._peak_limit_plan(peak_context)
+        power_kw = peak_context['power_kw']
+        pv_kw = peak_context['pv_kw']
+        theta_kw = peak_context['theta_kw']
+
+        def within_cap(run_now, served_now):
+            utilization = self._utilization(non_shiftable, run_now, served_now)
+            return power_kw(utilization) - pv_kw <= theta_kw
+
+        deferred = drained = 0
+        if action == 0 and not blocked:
+            deferred = min(run, self.queue_max_len - (waiting + swapped))
+            for count in range(deferred + 1):
+                if within_cap(run - count, served_due):
+                    deferred = count
+                    break
+        elif action == 2:
+            for count in range(min(spare - guard_direct, waiting), -1, -1):
+                if within_cap(run, served_due + count):
+                    drained = count
+                    break
+
+        for _ in range(served_due + drained):
+            self.tasks_queue.popleft()
+        self.tasks_queue.extend(
+            [{'day': self.current_day, 'hour': self.current_hour, 'utilization': 1}]
+            * (swapped + deferred))
+
+        self.current_utilization = self._utilization(
+            non_shiftable, run - deferred, served_due + drained)
+        self.global_total_steps += 1
+        delivered = 0 if deferred > 0 else (2 if drained > 0 else 1)
+        return self._finish_step(action, 0, drained, overdue_penalty, 0, extra_info={
+            'ls_peak_limit_requested_action': action,
+            'ls_peak_limit_delivered_action': delivered,
+            'ls_peak_limit_deferred': deferred,
+            'ls_peak_limit_drained': drained,
+            'ls_peak_limit_swapped': swapped,
+            'ls_peak_limit_guard_served': served_due,
+            'ls_peak_limit_guard_forced': int(served_due > 0),
+            'ls_peak_limit_blocked': int(blocked),
+        })
+
     def update_workload(self, workload):
         """
         Makes an environment step in`BatteryEnvFwd.

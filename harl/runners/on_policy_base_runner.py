@@ -25,6 +25,7 @@ from harl.utils.envs_tools import (
 )
 from harl.utils.models_tools import init_device
 from harl.utils.configs_tools import init_dir, save_config
+from harl.utils.pretrained_actors import actor_warmup_updates, build_initial_actor, initial_actor_entries
 from harl.envs import LOGGER_REGISTRY
 from harl.envs.sustaindc.metrics import build_trace_row, write_trace_csv
 from harl.envs.sustaindc.sequential import sequential_battery_index
@@ -51,6 +52,10 @@ def select_ep_team_rewards(rewards: np.ndarray, *, atol: float = 1e-7) -> np.nda
 
 class OnPolicyBaseRunner:
     """Base runner for on-policy algorithms."""
+
+    # A runner sets this True once its train() skips actor updates while
+    # in_actor_warmup() holds. train.actor_warmup_updates is refused otherwise.
+    supports_actor_warmup = False
 
     def __init__(self, args, algo_args, env_args):
         """Initialize the OnPolicyBaseRunner class.
@@ -88,7 +93,16 @@ class OnPolicyBaseRunner:
         self.fixed_validation = dict(algo_args["eval"].get("fixed_month_validation", {}))
         self.fixed_validation_enabled = bool(self.fixed_validation.get("enabled", False))
         self.validation_event = 0
-        
+        # Position of the update in progress (1-based, 0 outside run()) and the
+        # count of warm-up validation reports. Warm-up reports never become
+        # candidates, so they keep their own counter.
+        self.update_index = 0
+        self.warmup_event = 0
+        # Refuses a bad warm-up setting before any environment is built.
+        self.actor_warmup_updates = actor_warmup_updates(
+            algo_args, supported=self.supports_actor_warmup
+        )
+
         set_seed(algo_args["seed"])
         self.device = init_device(algo_args["device"])
         # if not self.algo_args["render"]["use_render"]:  # train, not render
@@ -169,6 +183,9 @@ class OnPolicyBaseRunner:
         print("observation_space: ", self.envs.observation_space)
         print("action_space: ", self.envs.action_space)
 
+        # train.init_actors starts the listed agents from saved weights
+        initial_entries = initial_actor_entries(algo_args, self.num_agents)
+
         # actor
         if self.share_param:
             self.actor = []
@@ -191,12 +208,23 @@ class OnPolicyBaseRunner:
         else:
             self.actor = []
             for agent_id in range(self.num_agents):
-                agent = ALGO_REGISTRY[args["algo"]](
-                    {**algo_args["model"], **algo_args["algo"]},
-                    self.envs.observation_space[agent_id],
-                    self.envs.action_space[agent_id],
-                    device=self.device,
-                )
+                if initial_entries is not None:
+                    agent = build_initial_actor(
+                        initial_entries[agent_id],
+                        index=agent_id,
+                        algo=args["algo"],
+                        algo_args=algo_args,
+                        obs_space=self.envs.observation_space[agent_id],
+                        act_space=self.envs.action_space[agent_id],
+                        device=self.device,
+                    )
+                else:
+                    agent = ALGO_REGISTRY[args["algo"]](
+                        {**algo_args["model"], **algo_args["algo"]},
+                        self.envs.observation_space[agent_id],
+                        self.envs.action_space[agent_id],
+                        device=self.device,
+                    )
                 self.actor.append(agent)
 
         # if self.algo_args["render"]["use_render"] is False:  # train, not render
@@ -322,6 +350,7 @@ class OnPolicyBaseRunner:
             self.compute()
             self.prep_training()  # change to train mode
 
+            self.update_index = episode
             actor_train_infos, critic_train_info = self.train()
 
             # Facility metrics for every episode. This is deliberately
@@ -347,7 +376,10 @@ class OnPolicyBaseRunner:
             if episode % self.algo_args["train"]["eval_interval"] == 0:
                 if self.fixed_validation_enabled:
                     self.prep_rollout()
-                    self._run_fixed_month_validation()
+                    if self.in_actor_warmup():
+                        self._run_warmup_validation()
+                    else:
+                        self._run_fixed_month_validation()
                 else:
                     if self.algo_args["eval"]["use_eval"]:
                         self.prep_rollout()
@@ -1039,6 +1071,34 @@ class OnPolicyBaseRunner:
         for agent_id in range(self.num_agents):
             self.actor[agent_id].prep_training()
         self.critic.prep_training()
+
+    def in_actor_warmup(self):
+        """True while the update in progress is a critic-only warm-up update."""
+        return 0 < self.update_index <= self.actor_warmup_updates
+
+    def _run_warmup_validation(self):
+        """Report the unchanged starting policies during warm-up, as a record only.
+
+        A warm-up report is never a candidate: it saves no checkpoint, joins no
+        manifest and exports no winner, and it does not advance the candidate
+        event counter.
+        """
+        self.warmup_event += 1
+        warmup_dir = Path(self.save_dir) / "warmup"
+        report = validate_fixed_months(
+            env_args=self.env_args,
+            actors=self.actor,
+            recurrent_n=self.recurrent_n,
+            rnn_hidden_size=self.rnn_hidden_size,
+            seed=int(self.fixed_validation.get("seed", self.algo_args["seed"]["seed"])),
+            event=self.warmup_event,
+            output_dir=warmup_dir / "traces",
+        )
+        event_dir = warmup_dir / f"event-{report.event}"
+        event_dir.mkdir(parents=True, exist_ok=False)
+        report_json = report.to_json()
+        report_json["eligible"] = validation_eligible(report, self.fixed_validation)
+        (event_dir / "validation.json").write_text(json.dumps(report_json, indent=2, allow_nan=False))
 
     def _run_fixed_month_validation(self):
         """Validate and retain objective-ranked complete-month candidates."""

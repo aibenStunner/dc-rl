@@ -1,0 +1,145 @@
+# Amendment 5 (A9), step 2: the workload agent learns beside the frozen A8 battery.
+# This is sustaindc_battery_only_week.yaml, the file A8 trained under, with four
+# changes: the agents list, the workload block, the reward and the lockstep block.
+# Every other key must equal the frozen run's env_args exactly; the lockstep
+# environment checks this at construction (harl/envs/sustaindc/lockstep.py).
+#
+# The lockstep environment runs two simulators from the same start. M applies the
+# workload agent's action and R always applies the workload noop. The frozen A8
+# actor dispatches the battery in both, from each simulator's own current-timing
+# observation, and cooling stays at the fixed hold. Runners see one agent,
+# agent_ls; agent_bat is listed because each simulator still has a battery.
+agents:
+  - agent_ls
+  - agent_bat
+# Montréal–Trudeau TMYx built from 2011–2025 NCEI ISD / ERA5 data.
+# `location: montreal` selects this EPW; the explicit carbon file selects
+# Electricity Maps Québec direct operational carbon intensity.
+location: montreal
+cintensity_file: "QC_NG_&_avgCI.csv"
+# Keep temperature, wind, and irradiance on the same unperturbed EPW timeline
+# while PV is active. Turn on only for a separate weather-randomization study.
+weather:
+  randomize: false
+# Roof-constrained fixed-tilt on-site PV. PV AC serves the facility bus first;
+# surplus is measured and curtailed, with no export-credit assumption.
+pv:
+  enabled: true
+  capacity_fraction_of_datacenter: 0.05
+  surface_tilt_deg: 35.0
+  surface_azimuth_deg: 180.0
+  dc_ac_ratio: 1.20
+  gamma_pdc_per_deg_c: -0.0037
+  system_losses_fraction: 0.1408
+  inverter_efficiency: 0.96
+  temperature_model: close_mount_glass_glass
+  export_policy: curtail
+workload_file: "Alibaba_CPU_Data_Hourly_1.csv"
+# scaling sizes the modelled hardware so that full-utilization facility
+# demand matches datacenter_capacity_mw at the design conditions recorded in
+# dc_env.sizing_metadata. It is a design rating, not a cap on every episode.
+# legacy reproduces the earlier fixed 20-rack sizing exactly.
+facility_sizing:
+  mode: scaling
+# Legacy observation range only; not the scaling BESS power rating.
+max_bat_cap_Mw: 1.0
+# Dispatchable BESS, not UPS backup: bus-side rated power is a fraction of
+# the facility rating and nominal cell energy is rated MW * duration hours.
+battery:
+  power_fraction: 1.0
+  duration_hours: 2.0
+  round_trip_efficiency: 0.90
+  degradation_cost_c_per_kwh: 5.78
+  initial_soc: 0.5
+  # Keep charging from establishing a new billing peak; PV surplus remains usable.
+  peak_charge_headroom: true
+  # running_peak: charging may lift grid import up to the billing running peak.
+  # tariff: up to the pricing model's charge_import_limit_kw; on winter Rate L
+  # that is also the daily 110% contract-power threshold until the month's
+  # optimization charge reaches its cap.
+  peak_charge_headroom_basis: tariff
+  # fixed_rate: a discharge action delivers the SOC rate curve (capped by load).
+  # peak_limit: a discharge action delivers only net import (load - PV) above
+  # the pre-step billing running peak, capped by the same curve. The running
+  # peak starts each month at the demand floor (0 kW on Rate M, 5000 kW on
+  # Rate L), so arming while it is low drains the battery like fixed_rate.
+  discharge_mode: peak_limit
+  # null: no hand-tuned discharge floor. The discharge target is the billing
+  # running peak alone, and when to arm is left to the policy.
+  discharge_peak_floor_kw: null
+  # current: the battery decides after an EMS meter reading of this interval's
+  # facility load, taken once workload and cooling have acted and before
+  # battery dispatch. previous: it sees only the previous interval's load.
+  # Saved checkpoint configs without this key load as previous.
+  observation_timing: current
+  # true: the battery also observes cos and sin of its position in the
+  # workload trace's 168-hour cycle, right after month_fraction (32 values).
+  observe_week_phase: true
+# Workload mode (A9). peak_limit makes workload action 0 a capped defer, 1 as
+# scheduled and 2 a capped drain, each held to the target
+# theta = max(pre-step running peak, peak_floor_kw). rule: agent leaves the choice
+# to the learner. peak_floor_kw is F = 5500 kW, chosen in step 1
+# (results/matched-evaluations/a9-step1-f-grid-seed102.json). observe_peak_context
+# adds month fraction, main SOC and causal headroom to the workload observation
+# (40 to 43 values).
+workload:
+  mode: peak_limit
+  rule: agent
+  peak_floor_kw: 5500.0
+  observe_peak_context: true
+# Same as sustaindc.yaml. FP gives the critic one input and one reward column
+# per agent; here the battery is the only agent.
+state_type: FP
+flexible_load: 0.6
+# Each independent episode is one complete calendar month in a non-leap year.
+# Random month starts do not preserve previous months' billing history.
+episode_start_policy: calendar_month
+# workload_lockstep: per step, the scaled step cost of M minus that of R, where
+# the step cost is the bill with the winter overrun accrual plus battery wear,
+# and at month end the scaled refill cost difference; M also pays overdue_weight
+# per overdue task-step. The noop earns exactly 0, and the summed reward is
+# -scale * (J_M - J_R) - overdue_weight * O_M, J = bill + wear + refill
+# (tests/test_workload_lockstep_reward.py). scale 0.01 per cent puts rewards in
+# dollars.
+reward:
+  mode: workload_lockstep
+  scale: 0.01
+  overdue_weight: 10000.0
+
+# Capacity (MW) of the datacenter -- also drives Hydro-Quebec tariff
+# auto-selection (Rate M below 5,000 kW / 5 MW, Rate L at/above).
+datacenter_capacity_mw: 10
+
+pricing:
+  model: hydro_quebec
+  config_file: data/Pricing/hydro_quebec_2026.yaml
+  options:
+    tariff: auto
+    demand_floor_kw: 0.0
+
+# Sample each episode's start day from the whole year rather than a +/-7 day
+# window around `month`. Must be True for the Hydro-Quebec winter period to
+# be reached at all -- with month: 6 every episode sits in July.
+sample_whole_year: True
+dc_config_file: "dc_config.json"
+month: 6
+days_per_episode: 30
+partial_obs: True
+nonoverlapping_shared_obs_space: True
+
+# Console verbosity for the training log:
+#   "off"     -- no per-episode facility summary
+#   "summary" -- curated headline metrics per episode (default)
+#   "full"    -- curated summary plus the legacy per-episode averages
+# This only affects console output. The full metric set is always written to
+# W&B and TensorBoard under the train/episode/* and train/interval/*
+# namespaces regardless of this setting.
+console_verbosity: summary
+
+# The frozen A8 actor, the seed-2 headline. Both files are read once and
+# checked against these SHA-256 digests before use. The paths are on lab-desk.
+lockstep:
+  config_path: /home/irdag/dev/grad-thesis/dc-rl/results/sustaindc/montreal/happo/battery-only-week-happo-s2/seed-00002-2026-11-18-22-05-15/config.json
+  config_sha256: cc6396d19ccbc4129fb9d17a7ed17f41ab96fccb4aa2aee3cd671bc13c15cdf2
+  checkpoint_path: /home/irdag/dev/grad-thesis/dc-rl/results/sustaindc/montreal/happo/battery-only-week-happo-s2/seed-00002-2026-11-18-22-05-15/models/actor_agent0.pt
+  checkpoint_sha256: 8c0b24a4950f2d3d6905fef46e412386c03e0a1d33276524071d303c2f34e408

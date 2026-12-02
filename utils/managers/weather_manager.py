@@ -9,6 +9,12 @@ PATH = str(REPO_ROOT)
 # Preserve the previous module-import side effect before wet-bulb calculation.
 psy.SetUnitSystem(psy.SI)
 
+# How EPW hourly rows map onto 15-minute steps. ``legacy`` keeps the original
+# grid, which reads row i at step 4i. ``hour_ending`` treats row i as the
+# reading at the end of its hour (clock time i + 1 h), so step k (clock time
+# k/4 h) reads row position k/4 - 1 and the first hour wraps to the last row.
+WEATHER_CLOCKS = ('legacy', 'hour_ending')
+
 
 class Weather_Manager():
     """Manager of the weather data.
@@ -26,7 +32,7 @@ class Weather_Manager():
         pres_column (int, optional): Column that contains the pressure data. Defaults to 9.
         timezone_shift (int, optional): Shift for the timezone. Defaults to 0.
     """
-    def __init__(self, filename='', location='NY', init_day=0, weight=0.02, desired_std_dev=0.75, temp_column=6, rh_column=8, pres_column=9, timezone_shift=0, debug=False, randomize=True):
+    def __init__(self, filename='', location='NY', init_day=0, weight=0.02, desired_std_dev=0.75, temp_column=6, rh_column=8, pres_column=9, timezone_shift=0, debug=False, randomize=True, clock='legacy'):
         """Initialize the Weather_Manager class.
 
         Args:
@@ -39,14 +45,26 @@ class Weather_Manager():
             rh_column (int, optional): Column that contains the relative humidity data. Defaults to 8.
             pres_column (int, optional): Column that contains the pressure data. Defaults to 9.
             timezone_shift (int, optional): Shift for the timezone. Defaults to 0.
+            clock (str, optional): Row-to-step mapping, one of WEATHER_CLOCKS. Defaults to 'legacy'.
         """
+        if type(clock) is not str or clock not in WEATHER_CLOCKS:
+            raise ValueError(f"weather.clock must be one of {WEATHER_CLOCKS}")
+        self.clock = clock
+
         # Load weather data from a CSV file
 
         if not location == '':
-            weather_data = pd.read_csv(PATH+f'/data/Weather/{location}', skiprows=8, header=None).values
+            epw_path = PATH+f'/data/Weather/{location}'
         else:
-            weather_data = pd.read_csv(PATH+f'/data/Weather/{filename}', skiprows=8, header=None).values
-        
+            epw_path = PATH+f'/data/Weather/{filename}'
+        weather_data = pd.read_csv(epw_path, skiprows=8, header=None).values
+        # Field 8 of the EPW LOCATION line is the file's local standard time
+        # minus UTC, in hours; None when the first line is not a LOCATION line.
+        with open(epw_path, encoding='utf-8', errors='replace') as epw_file:
+            location_fields = epw_file.readline().split(',')
+        self.epw_utc_offset_hours = (float(location_fields[8])
+                                     if location_fields[0] == 'LOCATION' and len(location_fields) > 8 else None)
+
         # The weather data has a granularity of 1 hour, so we need to interpolate it to have a granularity of 15 minutes
         temperature_data = weather_data[:,temp_column].astype(float)
         relative_humidity_data = weather_data[:,rh_column].astype(float)  # Added for relative humidity
@@ -60,19 +78,30 @@ class Weather_Manager():
 
         self.init_day = init_day
         # One year data=24*365=8760
-        x = range(0, len(temperature_data))
         self.timestep_per_hour = 4
+        if clock == 'hour_ending':
+            # Knot j + 1 holds row j at clock time j + 1 h; knot 0 wraps the
+            # file's last reading to midnight of the first day.
+            n_rows = len(temperature_data)
+            x = np.arange(-1, n_rows)
+            xtemperature_new = np.arange(n_rows * self.timestep_per_hour) / self.timestep_per_hour - 1
+            wet_bulb_series = np.asarray(self.wet_bulb_data, dtype=float)
+            wet_bulb_series = np.concatenate(([wet_bulb_series[-1]], wet_bulb_series))
+            temperature_series = np.concatenate(([temperature_data[-1]], temperature_data))
+        else:
+            x = range(0, len(temperature_data))
+            xtemperature_new = np.linspace(0, len(temperature_data), len(temperature_data)*self.timestep_per_hour )
+            wet_bulb_series = self.wet_bulb_data
+            temperature_series = temperature_data
 
-        xtemperature_new = np.linspace(0, len(temperature_data), len(temperature_data)*self.timestep_per_hour )
-        
         self.min_temp = 0
         self.max_temp = 45
-        
+
         # Interpolate the data to increase the number of data points
-        self.wet_bulb_data = np.interp(xtemperature_new, x, self.wet_bulb_data)
+        self.wet_bulb_data = np.interp(xtemperature_new, x, wet_bulb_series)
         self.norm_wet_bulb_data = normalize(self.wet_bulb_data, self.min_wb_temp, self.max_wb_temp)
 
-        self.temperature_data = np.interp(xtemperature_new, x, temperature_data)
+        self.temperature_data = np.interp(xtemperature_new, x, temperature_series)
         self.norm_temp_data = normalize(self.temperature_data, self.min_temp, self.max_temp)
 
         self.time_step = 0

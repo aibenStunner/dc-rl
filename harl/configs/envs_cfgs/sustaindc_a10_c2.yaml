@@ -1,0 +1,171 @@
+# A10 C2: a joint fine-tune of the workload, cooling and battery priors under the
+# sourced physics stack. This is sustaindc_a10_c1.yaml with the agents list, the
+# workload block, the reward mode and the lockstep block changed. Every other key
+# must equal the frozen run's env_args exactly; the lockstep environment checks this
+# at construction (harl/envs/sustaindc/lockstep.py).
+#
+# The lockstep environment runs two simulators from the same start. M applies all
+# three learners' actions. R applies the workload noop and the setpoint hold, and the
+# frozen A8 actor dispatches R's battery from R's own current-timing observation, so
+# the reference is the noop-workload, hold-cooling, A8-battery bill. Runners see three
+# agents, agent_ls, agent_dc then agent_bat, and all three are paid the same team
+# reward. The workload actor starts from the step-2 headline, the cooling actor from
+# the C1 headline and the battery actor from A8 (train.init_actors in the launch
+# config), each reading the first 43, 29 and 32 values of the padded observation.
+# The critic is new, and train.actor_warmup_updates holds all three actors still
+# while it fits.
+agents:
+  - agent_ls
+  - agent_dc
+  - agent_bat
+# Montréal–Trudeau TMYx built from 2011–2025 NCEI ISD / ERA5 data.
+# `location: montreal` selects this EPW; the explicit carbon file selects
+# Electricity Maps Québec direct operational carbon intensity.
+location: montreal
+cintensity_file: "QC_NG_&_avgCI.csv"
+# Keep temperature, wind, and irradiance on the same unperturbed EPW timeline
+# while PV is active. Turn on only for a separate weather-randomization study.
+# clock hour_ending: physics key. Each EPW row is the reading at the end of its
+# hour (utils/managers/weather_manager.py).
+weather:
+  randomize: false
+  clock: hour_ending
+# Physics key. Each carbon row is the average over the UTC hour that starts at its
+# timestamp; Montréal standard time is UTC-5 (utils/managers/carbon_intensity_manager.py).
+carbon:
+  clock: utc_hour_beginning
+  utc_offset_hours: -5.0
+# Physics key. The sourced chiller and cooling plant (envs/sourced_cooling_plant.py).
+# Server airflow follows the upper ASHRAE 2011 curve against inlet temperature, and
+# scaling sizing and the HVAC power bounds use the same sourced plant.
+cooling_plant:
+  model: sourced
+  server_airflow: ashrae_2011_upper
+  sizing_hvac: plant
+# Physics key. UPS, PDU, wiring, switchgear, generator and lighting losses from
+# Schneider White Papers 108 and 113, with a double-conversion UPS and the path
+# rated at the IT design power (envs/electrical_losses.py).
+electrical:
+  model: sourced
+  ups: double_conversion
+  capacity_factor: 1.0
+# Roof-constrained fixed-tilt on-site PV. PV AC serves the facility bus first;
+# surplus is measured and curtailed, with no export-credit assumption.
+pv:
+  enabled: true
+  capacity_fraction_of_datacenter: 0.05
+  surface_tilt_deg: 35.0
+  surface_azimuth_deg: 180.0
+  dc_ac_ratio: 1.20
+  gamma_pdc_per_deg_c: -0.0037
+  system_losses_fraction: 0.1408
+  inverter_efficiency: 0.96
+  temperature_model: close_mount_glass_glass
+  export_policy: curtail
+workload_file: "Alibaba_CPU_Data_Hourly_1.csv"
+# scaling sizes the modelled hardware so that full-utilization facility
+# demand matches datacenter_capacity_mw at the design conditions recorded in
+# dc_env.sizing_metadata. It is a design rating, not a cap on every episode.
+# legacy reproduces the earlier fixed 20-rack sizing exactly.
+facility_sizing:
+  mode: scaling
+# Legacy observation range only; not the scaling BESS power rating.
+max_bat_cap_Mw: 1.0
+# Dispatchable BESS, not UPS backup: bus-side rated power is a fraction of
+# the facility rating and nominal cell energy is rated MW * duration hours.
+battery:
+  power_fraction: 1.0
+  duration_hours: 2.0
+  round_trip_efficiency: 0.90
+  degradation_cost_c_per_kwh: 5.78
+  initial_soc: 0.5
+  # Keep charging from establishing a new billing peak; PV surplus remains usable.
+  peak_charge_headroom: true
+  # tariff: up to the pricing model's charge_import_limit_kw; on winter Rate L
+  # that is also the daily 110% contract-power threshold until the month's
+  # optimization charge reaches its cap.
+  peak_charge_headroom_basis: tariff
+  # peak_limit: a discharge action delivers only net import (load - PV) above
+  # the pre-step billing running peak, capped by the SOC rate curve.
+  discharge_mode: peak_limit
+  discharge_peak_floor_kw: null
+  # current: the battery decides after an EMS meter reading of this interval's
+  # facility load, taken once workload and cooling have acted.
+  observation_timing: current
+  observe_week_phase: true
+# The step-2 workload block, kept as the step-2 headline actor was trained:
+# peak_limit makes workload action 0 a capped defer, 1 as scheduled and 2 a capped
+# drain, each held to theta = max(pre-step running peak, peak_floor_kw). The floor
+# stays at the trained 5500 kW rather than P2's F' = 5000 kW, as the A10 physics
+# baseline did for the step-2 workload. observe_peak_context adds month fraction,
+# main SOC and causal headroom (40 to 43 values). peak_context_with_learned_cooling
+# allows those features while agent_dc learns. The cooling learner has not acted
+# when the workload observation is built, so the headroom's dry run reads the
+# cooling hold, action 1, which is what the base HVAC agent returned in training.
+workload:
+  mode: peak_limit
+  rule: agent
+  peak_floor_kw: 5500.0
+  observe_peak_context: true
+  peak_context_with_learned_cooling: true
+state_type: FP
+flexible_load: 0.6
+# Each independent episode is one complete calendar month in a non-leap year.
+# Random month starts do not preserve previous months' billing history.
+episode_start_policy: calendar_month
+# trio_lockstep: the cooling_lockstep terms paid to all three agents. Per step, the
+# scaled step cost of M minus that of R, where the step cost is the bill with the
+# winter overrun accrual plus battery wear, and at month end the scaled refill cost
+# difference. Each run's overdue, clamp and capacity-exceeded counts are charged as
+# M's less R's, so noop, hold and the frozen battery's own choice earn exactly 0
+# (tests/test_trio_lockstep_reward.py). scale 0.01 per cent puts rewards in dollars;
+# the clamp and capacity weights are C1's.
+reward:
+  mode: trio_lockstep
+  scale: 0.01
+  overdue_weight: 10000.0
+  clamp_weight: 10.0
+  capacity_weight: 1000.0
+
+# Capacity (MW) of the datacenter -- also drives Hydro-Quebec tariff
+# auto-selection (Rate M below 5,000 kW / 5 MW, Rate L at/above).
+datacenter_capacity_mw: 10
+
+# optimization_cap_basis billing_overrun: physics key. The monthly cap on Rate L
+# winter daily optimization charges is the monthly rate on the billing demand above
+# the daily threshold, Article 5.6 of the 2026 rates.
+pricing:
+  model: hydro_quebec
+  config_file: data/Pricing/hydro_quebec_2026.yaml
+  options:
+    tariff: auto
+    demand_floor_kw: 0.0
+    optimization_cap_basis: billing_overrun
+
+sample_whole_year: True
+dc_config_file: "dc_config.json"
+month: 6
+days_per_episode: 30
+partial_obs: True
+nonoverlapping_shared_obs_space: True
+console_verbosity: summary
+
+# The frozen A8 actor, the seed-2 headline. Both files are read once and checked
+# against these SHA-256 digests before use. The paths are on lab-desk.
+# learn_battery and learn_cooling together select the trio lockstep environment; R
+# keeps the frozen A8 battery either way. physics_added lists the physics keys this
+# file sets that the frozen run's configuration lacks; the battery then runs under
+# physics its own run did not model.
+lockstep:
+  config_path: /home/irdag/dev/grad-thesis/dc-rl/results/sustaindc/montreal/happo/battery-only-week-happo-s2/seed-00002-2026-11-18-22-05-15/config.json
+  config_sha256: cc6396d19ccbc4129fb9d17a7ed17f41ab96fccb4aa2aee3cd671bc13c15cdf2
+  checkpoint_path: /home/irdag/dev/grad-thesis/dc-rl/results/sustaindc/montreal/happo/battery-only-week-happo-s2/seed-00002-2026-11-18-22-05-15/models/actor_agent0.pt
+  checkpoint_sha256: 8c0b24a4950f2d3d6905fef46e412386c03e0a1d33276524071d303c2f34e408
+  learn_battery: true
+  learn_cooling: true
+  physics_added:
+    - carbon
+    - cooling_plant
+    - electrical
+    - pricing.options.optimization_cap_basis
+    - weather.clock

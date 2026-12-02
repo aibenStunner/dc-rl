@@ -6,6 +6,8 @@ import gymnasium as gym
 from gymnasium import spaces
 
 import envs.datacenter as DataCenter
+import envs.sourced_cooling_plant as sourced_cooling_plant
+import envs.electrical_losses as electrical_losses
 from utils import reward_creator
 
 class dc_gymenv(gym.Env):
@@ -86,7 +88,12 @@ class dc_gymenv(gym.Env):
         # IT + HVAC
         self.power_lb_kW = (self.ranges['Facility Total Building Electricity Demand Rate(Whole Building)'][0] + self.ranges['Facility Total HVAC Electricity Demand Rate(Whole Building)'][0]) / 1e3
         self.power_ub_kW = (self.ranges['Facility Total Building Electricity Demand Rate(Whole Building)'][1] + self.ranges['Facility Total HVAC Electricity Demand Rate(Whole Building)'][1]) / 1e3
-        
+        # Present only with an electrical loss model, which the meter includes.
+        overhead_range = self.ranges.get('Facility Electrical Overhead Rate')
+        if overhead_range is not None:
+            self.power_lb_kW = (self.ranges['Facility Total Building Electricity Demand Rate(Whole Building)'][0] + self.ranges['Facility Total HVAC Electricity Demand Rate(Whole Building)'][0] + overhead_range[0]) / 1e3
+            self.power_ub_kW = (self.ranges['Facility Total Building Electricity Demand Rate(Whole Building)'][1] + self.ranges['Facility Total HVAC Electricity Demand Rate(Whole Building)'][1] + overhead_range[1]) / 1e3
+
         super().__init__()
     
     def reset(self, *, seed=None, options=None):
@@ -159,45 +166,23 @@ class dc_gymenv(gym.Env):
         # action = np.random.randint(self.action_space.n)
         # print(f'Warning, using random action {action} in the dc environment')
         
-        crac_setpoint_delta = self.action_mapping[action]
-        
-        # Check if the current action is in the same direction as the last one
-        if crac_setpoint_delta == self.last_action and action != 0:
-            self.consecutive_actions += 1
-        else:
-            self.consecutive_actions = 1
-            self.action_scaling_factor = 1  # Reset scaling factor if the direction changes
+        (crac_setpoint_delta, self.consecutive_actions, self.action_scaling_factor,
+         requested_setpoint, self.raw_curr_stpt) = self._next_setpoint(action)
 
-        # Adjust the scaling factor based on consecutive actions
-        if self.consecutive_actions > 3:
-            self.action_scaling_factor += 1  # Increase the scale factor after every 3 consecutive actions
-        
-        requested_setpoint = self.raw_curr_stpt + crac_setpoint_delta * self.action_scaling_factor
-        self.raw_curr_stpt = max(min(requested_setpoint, self.max_temp), self.min_temp)
-    
-        ITE_load_pct_list = [self.cpu_load_frac*100 for i in range(self.DC_Config.NUM_RACKS)] 
-
-        self.rackwise_cpu_pwr, self.rackwise_itfan_pwr, self.rackwise_outlet_temp = \
-            self.dc.compute_datacenter_IT_load_outlet_temp(ITE_load_pct_list=ITE_load_pct_list, CRAC_setpoint=self.raw_curr_stpt)
-           
-            
-        avg_CRAC_return_temp = DataCenter.calculate_avg_CRAC_return_temp(rack_return_approach_temp_list=self.DC_Config.RACK_RETURN_APPROACH_TEMP_LIST,
-                                                                         rackwise_outlet_temp=self.rackwise_outlet_temp)
-        
-        data_center_total_ITE_Load = sum(self.rackwise_cpu_pwr) + sum(self.rackwise_itfan_pwr)
-        
-        
-        self.CRAC_Fan_load, self.CT_Cooling_load, self.CRAC_Cooling_load, self.Compressor_load, self.CW_pump_load, self.CT_pump_load  = DataCenter.calculate_HVAC_power(CRAC_setpoint=self.raw_curr_stpt,
-                                                                                                                                                                       avg_CRAC_return_temp=avg_CRAC_return_temp,
-                                                                                                                                                                       ambient_temp=self.ambient_temp,
-                                                                                                                                                                       data_center_full_load=data_center_total_ITE_Load,
-                                                                                                                                                                       DC_Config=self.DC_Config)
+        (self.rackwise_cpu_pwr, self.rackwise_itfan_pwr, self.rackwise_outlet_temp,
+         data_center_total_ITE_Load, hvac_loads, plant) = self._evaluate_plant(self.raw_curr_stpt, self.cpu_load_frac)
+        (self.CRAC_Fan_load, self.CT_Cooling_load, self.CRAC_Cooling_load,
+         self.Compressor_load, self.CW_pump_load, self.CT_pump_load) = hvac_loads
         self.HVAC_load = (self.CRAC_Fan_load + self.CT_Cooling_load + self.Compressor_load
                           + self.CW_pump_load + self.CT_pump_load)
-        available_cooling_w = DataCenter.chiller_available_cooling_capacity(
-            self.DC_Config.CHILLER_NOMINAL_COOLING_CAPACITY_W, self.ambient_temp
-        )
-        unmet_cooling_w = max(0.0, self.CRAC_Cooling_load - available_cooling_w)
+        if plant is None:
+            available_cooling_w = DataCenter.chiller_available_cooling_capacity(
+                self.DC_Config.CHILLER_NOMINAL_COOLING_CAPACITY_W, self.ambient_temp
+            )
+            unmet_cooling_w = max(0.0, self.CRAC_Cooling_load - available_cooling_w)
+        else:
+            available_cooling_w = plant.available_cooling_w
+            unmet_cooling_w = plant.unmet_cooling_w
         capacity_exceeded = float(unmet_cooling_w > 1e-6 * max(self.CRAC_Cooling_load, 1.0))
 
         # The air-cooled plant has no evaporative cooling-tower water use.
@@ -239,7 +224,34 @@ class dc_gymenv(gym.Env):
             'dc_CT_pump_power_kW': self.CT_pump_load / 1e3,
             'dc_water_usage': self.water_usage,
         }
-        
+        if plant is not None:
+            # In sourced mode the CT slot holds the dry-cooler economizer fan.
+            self.info.update({
+                'dc_crah_fan_power_kW': plant.crah_fan_w / 1e3,
+                'dc_economizer_fan_power_kW': plant.dry_cooler_fan_w / 1e3,
+                'dc_economizer_on': plant.economizer_on,
+                'dc_free_cooling_fraction': plant.free_cooling_fraction,
+                'dc_crah_flow_fraction': plant.crah_flow_fraction,
+                'dc_crah_flow_clamped': plant.crah_flow_clamped,
+                'dc_chillers_running': plant.chillers_running,
+                'dc_chiller_plr': plant.chiller_plr,
+                'dc_chw_supply_temp_c': plant.chw_supply_c,
+                'dc_chw_return_temp_c': plant.chw_return_c,
+                'dc_chw_flow_fraction': plant.chw_flow_fraction,
+            })
+        loss = self._electrical_loss(data_center_total_ITE_Load)
+        if loss is not None:
+            # The meter also carries the electrical distribution losses.
+            self.info.update({
+                'dc_total_power_kW': (data_center_total_ITE_Load + self.HVAC_load + loss.total_w) / 1e3,
+                'dc_electrical_overhead_kW': loss.total_w / 1e3,
+                'dc_ups_loss_kW': loss.ups_w / 1e3,
+                'dc_pdu_loss_kW': loss.pdu_w / 1e3,
+                'dc_wiring_loss_kW': loss.wiring_w / 1e3,
+                'dc_switchgear_loss_kW': loss.switchgear_w / 1e3,
+                'dc_generator_loss_kW': loss.generator_w / 1e3,
+                'dc_lighting_kW': loss.lighting_w / 1e3,
+            })
 
         #Done and truncated are managed by the main class, implement individual function if needed
         truncated = False
@@ -247,6 +259,97 @@ class dc_gymenv(gym.Env):
         # return processed/unprocessed state to agent
         if self.scale_obs:
             return self.normalize(self.raw_next_state), self.reward, done, truncated, self.info
+
+    def _next_setpoint(self, action):
+        """Setpoint bookkeeping the action would produce, without changing any state.
+
+        Returns (setpoint delta, consecutive-action count, scaling factor,
+        requested setpoint, clamped setpoint).
+        """
+        crac_setpoint_delta = self.action_mapping[action]
+
+        # Check if the current action is in the same direction as the last one
+        if crac_setpoint_delta == self.last_action and action != 0:
+            consecutive_actions = self.consecutive_actions + 1
+            action_scaling_factor = self.action_scaling_factor
+        else:
+            consecutive_actions = 1
+            action_scaling_factor = 1  # Reset scaling factor if the direction changes
+
+        # Adjust the scaling factor based on consecutive actions
+        if consecutive_actions > 3:
+            action_scaling_factor += 1  # Increase the scale factor after every 3 consecutive actions
+
+        requested_setpoint = self.raw_curr_stpt + crac_setpoint_delta * action_scaling_factor
+        setpoint = max(min(requested_setpoint, self.max_temp), self.min_temp)
+        return crac_setpoint_delta, consecutive_actions, action_scaling_factor, requested_setpoint, setpoint
+
+    def _evaluate_plant(self, setpoint, cpu_load_frac):
+        """IT and HVAC power for a setpoint and CPU load fraction.
+
+        Returns (rackwise CPU power, rackwise IT-fan power, rackwise outlet
+        temperature, total IT load in W, HVAC loads, plant result). The plant
+        result is the sourced plant's PlantResult, or None for the legacy HVAC
+        model. The only state it writes is the data-center model's rack inlet
+        temperatures and rack fan flows.
+        """
+        ITE_load_pct_list = [cpu_load_frac*100 for i in range(self.DC_Config.NUM_RACKS)]
+
+        rackwise_cpu_pwr, rackwise_itfan_pwr, rackwise_outlet_temp = \
+            self.dc.compute_datacenter_IT_load_outlet_temp(ITE_load_pct_list=ITE_load_pct_list, CRAC_setpoint=setpoint)
+
+        data_center_total_ITE_Load = sum(rackwise_cpu_pwr) + sum(rackwise_itfan_pwr)
+
+        design = getattr(self.DC_Config, 'cooling_plant_design', None)
+        if design is not None:
+            airflow = float(sum(rack.get_total_rack_fan_v() for rack in self.dc.racks_list))
+            plant = sourced_cooling_plant.evaluate_plant(
+                design, setpoint, self.ambient_temp, data_center_total_ITE_Load, airflow)
+            return (rackwise_cpu_pwr, rackwise_itfan_pwr, rackwise_outlet_temp,
+                    data_center_total_ITE_Load, plant.hvac_tuple(), plant)
+
+        avg_CRAC_return_temp = DataCenter.calculate_avg_CRAC_return_temp(rack_return_approach_temp_list=self.DC_Config.RACK_RETURN_APPROACH_TEMP_LIST,
+                                                                         rackwise_outlet_temp=rackwise_outlet_temp)
+
+        hvac_loads = DataCenter.calculate_HVAC_power(CRAC_setpoint=setpoint,
+                                                     avg_CRAC_return_temp=avg_CRAC_return_temp,
+                                                     ambient_temp=self.ambient_temp,
+                                                     data_center_full_load=data_center_total_ITE_Load,
+                                                     DC_Config=self.DC_Config)
+        return (rackwise_cpu_pwr, rackwise_itfan_pwr, rackwise_outlet_temp,
+                data_center_total_ITE_Load, hvac_loads, None)
+
+    def peek_total_power_kw(self, action, cpu_load_frac):
+        """Facility power in kW that step(action) would report at this CPU load.
+
+        A dry run: no setpoint, counter, observation or reporting state changes,
+        and the data-center model's inlet temperatures and fan flows are restored
+        even if the calculation raises. It uses the current ambient temperature.
+        """
+        if not 0.0 <= cpu_load_frac <= 1.0:
+            raise ValueError(f'CPU load must be in [0, 1], got {cpu_load_frac}')
+        setpoint = self._next_setpoint(action)[-1]
+        inlet_temp = self.dc.rackwise_inlet_temp
+        fan_flows = [rack.v_fan_rack for rack in self.dc.racks_list]
+        try:
+            _, _, _, ite_load_w, hvac_loads, _ = self._evaluate_plant(setpoint, cpu_load_frac)
+        finally:
+            self.dc.rackwise_inlet_temp = inlet_temp
+            for rack, flow in zip(self.dc.racks_list, fan_flows):
+                rack.v_fan_rack = flow
+        crac_fan, ct_cooling, _, compressor, cw_pump, ct_pump = hvac_loads
+        hvac_load_w = crac_fan + ct_cooling + compressor + cw_pump + ct_pump
+        loss = self._electrical_loss(ite_load_w)
+        if loss is not None:
+            return (ite_load_w + hvac_load_w + loss.total_w) / 1e3
+        return (ite_load_w + hvac_load_w) / 1e3
+
+    def _electrical_loss(self, ite_load_w):
+        """Electrical loss breakdown at this IT load, or None when the model is off."""
+        design = getattr(self.DC_Config, 'electrical_design', None)
+        if design is None:
+            return None
+        return electrical_losses.electrical_loss(design, ite_load_w)
 
     def NormalizeObservation(self,):
         """

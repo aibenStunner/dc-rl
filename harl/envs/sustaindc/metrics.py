@@ -312,8 +312,12 @@ class FacilityMetricAccumulator:
                                   ("pv_self", "pv_self_consumed_kwh", "pv_ac_kwh"),
                                   ("pv_curtail", "pv_curtailed_kwh", "pv_ac_kwh")):
             if _finite_real(info.get(left)) and _finite_real(info.get(right)):
+                right_value = info[right]
+                if name == "pue" and _finite_real(info.get("dc_electrical_overhead_kW")):
+                    # PUE counts every non-IT load on the meter.
+                    right_value = right_value + info["dc_electrical_overhead_kW"]
                 self._record("pair/" + name + "/left", info[left])
-                self._record("pair/" + name + "/right", info[right])
+                self._record("pair/" + name + "/right", right_value)
                 if name == "outlet_setpoint":
                     self._record("pair/outlet_setpoint/difference", info[left] - info[right])
 
@@ -409,6 +413,9 @@ _TRACE_PREFIXES = (
     ("workload/", (
         "ls_original_workload", "ls_shifted_workload", "ls_action",
         "ls_computed_tasks", "ls_tasks_processed", "ls_enforced",
+        "ls_peak_limit_requested_action", "ls_peak_limit_delivered_action",
+        "ls_peak_limit_deferred", "ls_peak_limit_drained", "ls_peak_limit_swapped",
+        "ls_peak_limit_guard_served", "ls_peak_limit_guard_forced", "ls_peak_limit_blocked",
     )),
     ("sla/", (
         "ls_tasks_in_queue", "ls_norm_tasks_in_queue", "ls_tasks_dropped",
@@ -425,6 +432,9 @@ _TRACE_PREFIXES = (
         "dc_ITE_total_power_kW", "dc_HVAC_total_power_kW", "dc_CT_total_power_kW",
         "dc_Compressor_total_power_kW", "dc_total_power_kW",
         "dc_CW_pump_power_kW", "dc_CT_pump_power_kW",
+        "dc_electrical_overhead_kW", "dc_ups_loss_kW", "dc_pdu_loss_kW",
+        "dc_wiring_loss_kW", "dc_switchgear_loss_kW", "dc_generator_loss_kW",
+        "dc_lighting_kW",
     )),
     ("water/", ("dc_water_usage",)),
     ("carbon/", ("bat_avg_CI", "bat_CO2_footprint")),

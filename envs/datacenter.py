@@ -1,6 +1,8 @@
 import os
 import numpy as np
 
+from envs.server_airflow import flow_multiplier
+
 class CPU():
 
     def __init__(self, full_load_pwr = None, idle_pwr = None, cpu_config = None): 
@@ -76,6 +78,15 @@ class Rack():
         self.num_CPUs = len(self.CPU_list)
         self.cpu_and_fan_init()
         self.v_fan_rack = None  # will be later pointing to a 1d np array whose shape is the number of cpus in the rack class
+        # 'legacy' keeps the dc_config fan curve. The ASHRAE options scale the
+        # dc_config airflow at INLET_TEMP_RANGE[0] by envs/server_airflow.py,
+        # so that reference temperature must lie where the multiplier is 1.
+        self.server_airflow = getattr(self.rack_config, 'server_airflow', 'legacy')
+        if self.server_airflow != 'legacy':
+            reference_c = self.rack_config.INLET_TEMP_RANGE[0]
+            if flow_multiplier(self.server_airflow, reference_c) != 1.0:
+                raise ValueError(f'INLET_TEMP_RANGE[0] = {reference_c} C is above the flat part '
+                                 f'of the {self.server_airflow} airflow curve')
   
     def cpu_and_fan_init(self,):
         """
@@ -172,17 +183,25 @@ class Rack():
         cpu_power = np.max(temp_arr,axis=0)
         
         # itfan
-        low_utilization_ratio = self.m_itfan * inlet_temp + self.c_itfan
-        inlet_fraction = (inlet_temp - self.inlet_temp_lb) / (self.inlet_temp_ub - self.inlet_temp_lb)
-        high_utilization_ratio = (
-            self.rack_config.IT_FAN_AIRFLOW_RATIO_LB[1]
-            + (self.rack_config.IT_FAN_AIRFLOW_RATIO_UB[1] - self.rack_config.IT_FAN_AIRFLOW_RATIO_LB[1]) * inlet_fraction
-        )
         utilization_fraction = np.clip((ITE_load_pct - 25.0) / 75.0, 0.0, 1.0)
-        itfan_v_ratio_at_inlet_temp = np.clip(
-            low_utilization_ratio + (high_utilization_ratio - low_utilization_ratio) * utilization_fraction,
-            0.0, 1.0,
-        )
+        if self.server_airflow == 'legacy':
+            low_utilization_ratio = self.m_itfan * inlet_temp + self.c_itfan
+            inlet_fraction = (inlet_temp - self.inlet_temp_lb) / (self.inlet_temp_ub - self.inlet_temp_lb)
+            high_utilization_ratio = (
+                self.rack_config.IT_FAN_AIRFLOW_RATIO_LB[1]
+                + (self.rack_config.IT_FAN_AIRFLOW_RATIO_UB[1] - self.rack_config.IT_FAN_AIRFLOW_RATIO_LB[1]) * inlet_fraction
+            )
+            itfan_v_ratio_at_inlet_temp = np.clip(
+                low_utilization_ratio + (high_utilization_ratio - low_utilization_ratio) * utilization_fraction,
+                0.0, 1.0,
+            )
+        else:
+            # Airflow at INLET_TEMP_RANGE[0] versus utilization, scaled by the
+            # sourced relative airflow increase at this inlet temperature.
+            ratio_lb = self.rack_config.IT_FAN_AIRFLOW_RATIO_LB
+            reference_ratio = ratio_lb[0] + (ratio_lb[1] - ratio_lb[0]) * utilization_fraction
+            itfan_v_ratio_at_inlet_temp = np.clip(
+                reference_ratio * flow_multiplier(self.server_airflow, inlet_temp), 0.0, 1.0)
         itfan_pwr = self.ITFAN_REF_P * (itfan_v_ratio_at_inlet_temp/self.ITFAN_REF_V_RATIO)  # [4] Eqn (3)
         self.v_fan_rack = self.IT_FAN_FULL_LOAD_V*itfan_v_ratio_at_inlet_temp
         

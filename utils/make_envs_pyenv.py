@@ -12,6 +12,9 @@ from envs.dc_gym import dc_gymenv
 from utils.utils_cf import get_init_day
 
 import envs.datacenter as DataCenter
+from envs.sourced_cooling_plant import (build_plant_design, evaluate_plant, resolve_cooling_plant,
+                                        sizing_points)
+from envs.electrical_losses import build_electrical_design, electrical_loss, resolve_electrical
 from utils.dc_config_reader import DC_Config
 
 import itertools
@@ -55,7 +58,8 @@ def make_bat_fwd_env(month,
                     degradation_cost_c_per_kwh : float = 5.78,
                     initial_soc: float = 0.0,
                     rated_power_mw: float = None,
-                    discharge_mode: str = 'fixed_rate'
+                    discharge_mode: str = 'fixed_rate',
+                    observe_week_phase: bool = False
                     ):
     """Method to build the Battery environment.
 
@@ -67,6 +71,8 @@ def make_bat_fwd_env(month,
         discharge_mode (str, optional): 'fixed_rate' discharges at the SOC rate curve;
             'peak_limit' discharges only the net-import excess over the target set by
             set_discharge_peak_target_kw. Defaults to 'fixed_rate'.
+        observe_week_phase (bool, optional): Declare the 32-value observation that
+            adds the weekly-phase pair. Defaults to False (30 values).
 
     Returns:
         battery_env_fwd: Batery environment.
@@ -83,12 +89,39 @@ def make_bat_fwd_env(month,
                  'degradation_cost_c_per_kwh': degradation_cost_c_per_kwh,
                  'initial_soc': initial_soc,
                  'rated_power_mw': rated_power_mw,
-                 'discharge_mode': discharge_mode}
+                 'discharge_mode': discharge_mode,
+                 'observe_week_phase': observe_week_phase}
     bat_env = battery_env_fwd(env_config)
     return bat_env
 
-def _size_scaling(config, target_mw, min_temp, max_temp, ambient):
-    """Calibrate a deterministic cyclic layout using the runtime meter boundary."""
+def _sourced_hvac_w(result):
+    """Metered HVAC power of one sourced plant result, W."""
+    return result.crah_fan_w + result.dry_cooler_fan_w + result.chiller_power_w + result.pump_w
+
+
+def _size_scaling(config, target_mw, min_temp, max_temp, ambient, electrical=None, plant=None):
+    """Calibrate a deterministic cyclic layout to the target rating.
+
+    By default each candidate is rated at full utilization and the maximum
+    setpoint with the original HVAC equations, which is the runtime meter
+    under the legacy cooling plant only. With resolved plant settings of
+    model 'sourced' and sizing_hvac 'plant', each candidate is rated with the
+    sourced plant sized for that candidate, at the worst full-load point of
+    the setpoint grid at the design ambient, so the rating matches the
+    runtime meter under the sourced plant.
+
+    With an electrical model on (resolved settings), each candidate's rating
+    also counts the electrical losses, with the electrical path sized to its
+    full IT load at the maximum setpoint as at runtime.
+    """
+    losses_on = electrical is not None and electrical['model'] != 'none'
+    plant_sizing = (plant is not None and plant['model'] == 'sourced'
+                    and plant['sizing_hvac'] == 'plant')
+    plant_worst = {}
+
+    def overhead_w(it):
+        return electrical_loss(build_electrical_design(electrical, it), it).total_w
+
     config.sizing_mode = 'scaling'
     # Preserve the original template rack density and characteristics.
     # servers, preserving each source rack's CPU and thermal characteristics.
@@ -138,11 +171,30 @@ def _size_scaling(config, target_mw, min_temp, max_temp, ambient):
                                            config.RACK_CPU_CONFIG, config.MAX_W_PER_RACK, config)
         cpu, fan, outlet = dc.compute_datacenter_IT_load_outlet_temp([100.0] * count, max_temp)
         it = sum(cpu) + sum(fan)
-        return_temp = DataCenter.calculate_avg_CRAC_return_temp(config.RACK_RETURN_APPROACH_TEMP_LIST, outlet)
-        crac, tower, _, compressor, cw, ct = DataCenter.calculate_HVAC_power(
-            max_temp, return_temp, ambient, it, config)
-        result = (it + crac + tower + compressor + cw + ct,
-                  it, tower, compressor, crac, cw, ct)
+        if plant_sizing:
+            points = sizing_points(config, min_temp, max_temp)
+            design = build_plant_design(points, ambient,
+                                        crah_fan_w_per_cfm=plant['crah_fan_w_per_cfm'],
+                                        dry_cooler_fan_basis=plant['dry_cooler_fan_basis'])
+            electrical_design = build_electrical_design(electrical, it) if losses_on else None
+            rows = []
+            for sp, it_sp, airflow in points:
+                r = evaluate_plant(design, sp, ambient, it_sp, airflow)
+                loss = electrical_loss(electrical_design, it_sp).total_w if losses_on else 0.0
+                rows.append((it_sp + _sourced_hvac_w(r) + loss, sp, it_sp, r, loss))
+            # The first maximum, so ties resolve to the lowest setpoint.
+            total, sp, it_sp, r, loss = max(rows, key=lambda row: row[0])
+            result = (total, it_sp, r.dry_cooler_fan_w, r.chiller_power_w, r.crah_fan_w,
+                      r.pump_w, 0.0)
+            plant_worst[key] = (sp, loss)
+        else:
+            return_temp = DataCenter.calculate_avg_CRAC_return_temp(config.RACK_RETURN_APPROACH_TEMP_LIST, outlet)
+            crac, tower, _, compressor, cw, ct = DataCenter.calculate_HVAC_power(
+                max_temp, return_temp, ambient, it, config)
+            total = it + crac + tower + compressor + cw + ct
+            if losses_on:
+                total += overhead_w(it)
+            result = (total, it, tower, compressor, crac, cw, ct)
         if not all(np.isfinite(result)) or result[0] <= 0:
             raise ValueError('Facility sizing produced nonfinite or nonpositive power')
         measured[key] = result
@@ -195,7 +247,7 @@ def _size_scaling(config, target_mw, min_temp, max_temp, ambient):
     # Restore the winning layout even when its cached evaluation was not last.
     del measured[best]
     evaluate(*best)
-    return {'mode': 'scaling', 'target_mw': target_mw, 'achieved_mw': total / 1e6,
+    metadata = {'mode': 'scaling', 'target_mw': target_mw, 'achieved_mw': total / 1e6,
             'relative_error': error, 'rack_count': best[0],
             'servers_per_rack': best[1] if best[1] is not None else full_density,
             'server_count': sum(map(len, config.RACK_CPU_CONFIG)),
@@ -207,6 +259,18 @@ def _size_scaling(config, target_mw, min_temp, max_temp, ambient):
             'crac_fan_mw': crac / 1e6, 'cw_pump_mw': cw / 1e6,
             'ct_pump_mw': ct / 1e6,
             'caveat': 'Modeled design rating, not a cap or independently validated site demand; all computed cooling equipment is included in the meter.'}
+    if plant_sizing:
+        # crac_setpoint_c is the worst full-load setpoint; tower_fan_mw holds
+        # the dry-cooler fan, compressor_mw the chillers and cw_pump_mw the
+        # chilled-water pumps, the same slots the runtime info uses.
+        worst_setpoint, loss = plant_worst[best]
+        metadata['crac_setpoint_c'] = worst_setpoint
+        metadata['sizing_hvac'] = 'plant'
+        if losses_on:
+            metadata['electrical_overhead_mw'] = loss / 1e6
+    elif losses_on:
+        metadata['electrical_overhead_mw'] = overhead_w(it) / 1e6
+    return metadata
 
 
 def make_dc_pyeplus_env(month : int = 1,
@@ -220,6 +284,8 @@ def make_dc_pyeplus_env(month : int = 1,
                         use_ls_cpu_load : bool = False,
                         num_sin_cos_vars : int = 4,
                         facility_sizing_mode: str = 'legacy',
+                        cooling_plant=None,
+                        electrical=None,
                         ):
     """Method that creates the data center environment with the timeline, location, proper data files, gym specifications and auxiliary methods
 
@@ -238,11 +304,33 @@ def make_dc_pyeplus_env(month : int = 1,
             sizes racks to IT plus all modeled cooling equipment at full
             utilization, maximum setpoint, and location design ambient. This is
             a modeled design rating, not a power cap or site calibration.
+        cooling_plant (mapping, optional): cooling plant settings, see
+            envs.sourced_cooling_plant. None or model 'legacy' keeps the
+            original HVAC model; model 'sourced' sizes the sourced chilled-water
+            plant at full utilization over the setpoint range and the location
+            design ambient. With server_airflow 'legacy' and sizing_hvac
+            'legacy', rack sizing, observation ranges and power bounds are
+            unchanged in both cases. Other server_airflow values change server
+            fan power and airflow, so they also change rack sizing, plant
+            sizing and observation ranges. sizing_hvac 'plant' under model
+            'sourced' rates scaling sizing and sets the HVAC and power bounds
+            with the sourced plant itself, so the rating and bounds match the
+            runtime meter; under model 'legacy' it changes nothing.
+        electrical (mapping, optional): electrical loss settings, see
+            envs.electrical_losses. None or model 'none' keeps the meter at IT
+            plus cooling, with ranges, bounds and sizing unchanged. Model
+            'sourced' adds UPS, PDU, wiring, switchgear, generator and lighting
+            losses to the meter, sized to the IT load at full utilization and
+            the maximum setpoint; scaling sizing then counts them in the
+            rating, and the total-power range, power bounds and default
+            battery energy include them.
     Returns:
         envs.dc_gym.dc_gymenv: The environment instantiated with the particular month.
     """
     if facility_sizing_mode not in ('legacy', 'scaling'):
         raise ValueError(f'Unknown facility_sizing_mode: {facility_sizing_mode!r}')
+    plant_cfg = resolve_cooling_plant(cooling_plant)
+    elec_cfg = resolve_electrical(electrical)
     observation_variables = []
     ############################################################################
     ######################### Standard Variables included as default ###########
@@ -284,6 +372,9 @@ def make_dc_pyeplus_env(month : int = 1,
     
     # from DC_Config, scale the variable number of CPUs to have a similar value to "datacenter_capacity_mw"
     dc_config = DC_Config(dc_config_file=dc_config_file, datacenter_capacity_mw=datacenter_capacity_mw)  # Specify the relative or absolute path
+    # Set before sizing so racks, plant sizing and observation ranges all use
+    # the same server airflow curve.
+    dc_config.server_airflow = plant_cfg['server_airflow']
 
     # Perform Cooling Tower Sizing
     # This step determines the potential maximum loading of the CT
@@ -312,14 +403,38 @@ def make_dc_pyeplus_env(month : int = 1,
 
     if facility_sizing_mode == 'scaling':
         sizing_metadata = _size_scaling(dc_config, datacenter_capacity_mw, min_temp,
-                                           max_temp, max_amb_temperature)
+                                           max_temp, max_amb_temperature,
+                                           electrical=elec_cfg, plant=plant_cfg)
     else:
         sizing_metadata = {'mode': 'legacy'}
     dc_config.sizing_metadata = sizing_metadata
     ctafr, ct_rated_load = DataCenter.chiller_sizing(dc_config, min_CRAC_setpoint=min_temp, max_CRAC_setpoint=max_temp, max_ambient_temp=max_amb_temperature)
     dc_config.CT_REFRENCE_AIR_FLOW_RATE = ctafr
     dc_config.CHILLER_NOMINAL_COOLING_CAPACITY_W = ct_rated_load
-    
+    plant_points = None
+    if plant_cfg['model'] == 'sourced':
+        plant_points = sizing_points(dc_config, min_temp, max_temp)
+        dc_config.cooling_plant_design = build_plant_design(
+            plant_points, max_amb_temperature,
+            crah_fan_w_per_cfm=plant_cfg['crah_fan_w_per_cfm'],
+            dry_cooler_fan_basis=plant_cfg['dry_cooler_fan_basis'])
+    else:
+        dc_config.cooling_plant_design = None
+    if elec_cfg['model'] != 'none':
+        # Size the electrical path to the IT load at full utilization and the
+        # maximum setpoint, the same point scaling sizing uses.
+        design_model = DataCenter.DataCenter_ITModel(
+            num_racks=dc_config.NUM_RACKS,
+            rack_supply_approach_temp_list=dc_config.RACK_SUPPLY_APPROACH_TEMP_LIST,
+            rack_CPU_config=dc_config.RACK_CPU_CONFIG, max_W_per_rack=dc_config.MAX_W_PER_RACK,
+            DC_ITModel_config=dc_config)
+        design_cpu, design_fan, _ = design_model.compute_datacenter_IT_load_outlet_temp(
+            [100.0] * dc_config.NUM_RACKS, max_temp)
+        dc_config.electrical_design = build_electrical_design(
+            elec_cfg, sum(design_cpu) + sum(design_fan))
+    else:
+        dc_config.electrical_design = None
+
     
     # Perform sizing of ITE power and ambient temperature
     # Find highest and lowest values of ITE power, rackwise outlet temperature
@@ -353,7 +468,21 @@ def make_dc_pyeplus_env(month : int = 1,
     chilled_water_pump_w = (dc_config.CW_PRESSURE_DROP * dc_config.CW_WATER_FLOW_RATE
                             / dc_config.CW_PUMP_EFFICIENCY)
     hvac_max_load = crac_fan_load + chiller_max_load + chilled_water_pump_w
-    max_dc_power_w = 1.1 * (max(total_ite_pwr) + hvac_max_load) # Watts
+    if plant_cfg['model'] == 'sourced' and plant_cfg['sizing_hvac'] == 'plant':
+        # The runtime plant's HVAC bound: its largest full-load draw at the
+        # design ambient over the setpoint grid.
+        hvac_max_load = max(
+            _sourced_hvac_w(evaluate_plant(dc_config.cooling_plant_design, sp,
+                                           max_amb_temperature, it_sp, airflow))
+            for sp, it_sp, airflow in plant_points)
+    electrical_design = dc_config.electrical_design
+    if electrical_design is not None:
+        # Losses rise with IT load, so the IT extremes bound them.
+        loss_min_w = electrical_loss(electrical_design, min(total_ite_pwr)).total_w
+        loss_max_w = electrical_loss(electrical_design, max(total_ite_pwr)).total_w
+        max_dc_power_w = 1.1 * (max(total_ite_pwr) + hvac_max_load + loss_max_w)
+    else:
+        max_dc_power_w = 1.1 * (max(total_ite_pwr) + hvac_max_load) # Watts
     
     # By carbon explorer paper, we need a battery to feed the DC by at least 1 hours, so we need the energy metric
     num_hours_battery = 1
@@ -382,7 +511,14 @@ def make_dc_pyeplus_env(month : int = 1,
         'batterySoC': [0.0, max_bat_cap_Mw*1e6],
         'max_battery_energy_Mwh' : max_dc_energy
     }
-    
+    if electrical_design is not None:
+        # Not an observation variable: it widens the total range and the
+        # power bounds only.
+        ranges['Facility Electrical Overhead Rate'] = [0.9 * loss_min_w, 1.1 * loss_max_w]
+        ranges['Facility Total Electricity Demand Rate(Whole Building)'] = [
+            0.9 * (min(total_ite_pwr) + loss_min_w),
+            1.1 * (max(total_ite_pwr) + hvac_max_load + loss_max_w)]
+
     ################################################################################
     ############################## Create the Environment ##########################
     ################################################################################
@@ -405,7 +541,9 @@ def make_dc_pyeplus_env(month : int = 1,
     dc_env.NormalizeObservation()
     max_dc_pw = ranges['Facility Total HVAC Electricity Demand Rate(Whole Building)'][1]+\
         ranges['Facility Total Building Electricity Demand Rate(Whole Building)'][1]
-    
+    if electrical_design is not None:
+        max_dc_pw += ranges['Facility Electrical Overhead Rate'][1]
+
     return dc_env, max_dc_pw
     
     

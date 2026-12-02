@@ -1,10 +1,54 @@
 """Carbon-intensity trace manager."""
+import math
+
 import numpy as np
 import pandas as pd
 
 from .common import CoherentNoise, REPO_ROOT, _cyc, _cyc_at
 
 PATH = str(REPO_ROOT)
+
+# How hourly carbon-intensity rows map onto 15-minute steps. ``legacy`` keeps
+# the original grid, which reads row i at step 4i as if row 0 were local
+# midnight. ``utc_hour_beginning`` treats each row as the average over the UTC
+# hour that starts at its timestamp and holds it for that hour: step k (local
+# standard time k/4 h) reads the row whose UTC hour contains k/4 h minus
+# ``utc_offset_hours``. Hours before the first row or after the last wrap to
+# the same date and hour of the file's year.
+CI_CLOCKS = ('legacy', 'utc_hour_beginning')
+
+
+def resolve_ci_clock(clock, utc_offset_hours):
+    """Validate a carbon clock and return its UTC offset in 15-minute steps.
+
+    Returns None for the legacy clock, which takes no offset.
+    """
+    if type(clock) is not str or clock not in CI_CLOCKS:
+        raise ValueError(f"carbon.clock must be one of {CI_CLOCKS}")
+    if clock == 'legacy':
+        if utc_offset_hours is not None:
+            raise ValueError("carbon.utc_offset_hours applies only to the 'utc_hour_beginning' clock")
+        return None
+    if (isinstance(utc_offset_hours, bool) or not isinstance(utc_offset_hours, (int, float))
+            or not math.isfinite(utc_offset_hours) or not -12 <= utc_offset_hours <= 14
+            or utc_offset_hours * 4 != round(utc_offset_hours * 4)):
+        raise ValueError("carbon.utc_offset_hours must be a finite multiple of 0.25 h in [-12, 14]")
+    return int(round(utc_offset_hours * 4))
+
+
+def _check_hourly_utc_stamps(frame, n_rows):
+    """Require explicit UTC stamps, hourly from 1 January 00:00, for the UTC clock."""
+    if 'timestamp' not in frame.columns:
+        raise ValueError("carbon.clock 'utc_hour_beginning' needs a 'timestamp' column")
+    text = frame['timestamp'].astype(str).values[:n_rows]
+    if not all(s.endswith('+00:00') or s.endswith('Z') for s in text):
+        raise ValueError("carbon.clock 'utc_hour_beginning' needs timestamps marked as UTC")
+    stamps = pd.DatetimeIndex(pd.to_datetime(text, utc=True))
+    first = stamps[0]
+    hours = (stamps - first) / pd.Timedelta(hours=1)
+    if (first.month, first.day, first.hour, first.minute, first.second) != (1, 1, 0, 0, 0) \
+            or not np.array_equal(hours, np.arange(n_rows)):
+        raise ValueError("carbon.clock 'utc_hour_beginning' needs hourly stamps from 1 January 00:00 UTC")
 
 
 class CI_Manager():
@@ -19,7 +63,7 @@ class CI_Manager():
         desired_std_dev (float, optional): Desired standard deviation for coherent noise. Defaults to 5.
         timezone_shift (int, optional): Shift for the timezone. Defaults to 0.
     """
-    def __init__(self, filename='', location='NYIS', init_day=0, future_steps=4, weight=0.1, desired_std_dev=5, timezone_shift=0, debug=False):
+    def __init__(self, filename='', location='NYIS', init_day=0, future_steps=4, weight=0.1, desired_std_dev=5, timezone_shift=0, debug=False, clock='legacy', utc_offset_hours=None):
         """Initialize the CI_Manager class.
 
         Args:
@@ -30,15 +74,25 @@ class CI_Manager():
             weight (float, optional): Weight value for coherent noise. Defaults to 0.1.
             desired_std_dev (float, optional): Desired standard deviation for coherent noise. Defaults to 5.
             timezone_shift (int, optional): Shift for the timezone. Defaults to 0.
+            clock (str, optional): Row-to-step mapping, one of CI_CLOCKS. Defaults to 'legacy'.
+            utc_offset_hours (float, optional): Local standard time minus UTC, for the
+                'utc_hour_beginning' clock only. Defaults to None.
         """
+        offset_steps = resolve_ci_clock(clock, utc_offset_hours)
+        self.clock = clock
+        self.utc_offset_hours = utc_offset_hours
+
         # Load carbon intensity data from a CSV file
         # One year data=24*365=8760
         if not location == '':
-            carbon_data_list = pd.read_csv(PATH+f"/data/CarbonIntensity/{location}_NG_&_avgCI.csv")['avg_CI'].values[:8760]
+            carbon_frame = pd.read_csv(PATH+f"/data/CarbonIntensity/{location}_NG_&_avgCI.csv")
         else:
-            carbon_data_list = pd.read_csv(PATH+f"/data/CarbonIntensity/{filename}")['avg_CI'].values[:8760]
+            carbon_frame = pd.read_csv(PATH+f"/data/CarbonIntensity/{filename}")
+        carbon_data_list = carbon_frame['avg_CI'].values[:8760]
 
         assert len(carbon_data_list) == 8760, "The number of data points in the carbon intensity data is not one year data=24*365=8760."
+        if offset_steps is not None:
+            _check_hourly_utc_stamps(carbon_frame, len(carbon_data_list))
         self.debug = debug
         carbon_data_list = carbon_data_list.astype(float)
         self.init_day = init_day
@@ -59,12 +113,19 @@ class CI_Manager():
             # carbon_data_list = np.sin(2 * np.pi * t / self.time_steps_day) * 0.5 + 0.5  # Create sine wave with period of 24 timesteps (one day)
     
             
-        x = range(0, len(carbon_data_list))
-        xcarbon_new = np.linspace(0, len(carbon_data_list), len(carbon_data_list)*self.timestep_per_hour)
-        
-        # Interpolate the carbon data to increase the number of data points
-        self.carbon_smooth = np.interp(xcarbon_new, x, carbon_data_list)
-        
+        if offset_steps is None:
+            x = range(0, len(carbon_data_list))
+            xcarbon_new = np.linspace(0, len(carbon_data_list), len(carbon_data_list)*self.timestep_per_hour)
+
+            # Interpolate the carbon data to increase the number of data points
+            self.carbon_smooth = np.interp(xcarbon_new, x, carbon_data_list)
+        else:
+            # Step k is local standard time k/4 h, which is UTC (k - 4 * offset)/4 h.
+            n_rows = len(carbon_data_list)
+            steps = np.arange(n_rows * self.timestep_per_hour)
+            rows = ((steps - offset_steps) // self.timestep_per_hour) % n_rows
+            self.carbon_smooth = carbon_data_list[rows]
+
         # Shift the data to match the timezone shift
         self.carbon_smooth =  np.roll(self.carbon_smooth, -1*self.timezone_shift*self.timestep_per_hour)
 

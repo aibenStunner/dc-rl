@@ -69,6 +69,28 @@ selects the proposed large-data-centre scenario explicitly; it is never
 automatically selected and its YAML metadata marks it as unapproved and
 approximate.
 
+Winter Rate L adds a daily optimization charge on each day's peak above 110%
+of contract power. Article 5.6 of the 2026 rates limits a month's daily
+charges to the monthly optimization charge applied to the part of the billing
+demand above 110% of contract power. The ``optimization_cap_basis`` option
+selects how the model applies that limit:
+
+.. code-block:: yaml
+
+   options:
+     tariff: rate_l
+     optimization_cap_basis: billing_overrun   # default: contract_power
+
+``billing_overrun`` follows Article 5.6. The month owes the smaller of the sum
+of its daily charges and the monthly rate times the billing-demand overrun.
+The model charges it as the month runs, so a later, higher peak raises the
+limit and can bill daily charges that an earlier, lower limit had held back.
+``contract_power`` is the default and keeps the earlier behavior, which
+multiplies the monthly rate by the whole contract power. That limit is
+$132,100 at a 5,000 kW contract, which is larger than the article's for any
+billing demand below 10,500 kW. Existing configurations and saved checkpoint
+configs therefore bill as before unless they set the option.
+
 Units
 -----
 
@@ -229,9 +251,12 @@ running peak, so ``flat``, ``time_of_use``, and ``time_series`` behave as
 The Hydro-Québec implementation returns the billing peak (the running peak, or
 the next month's opening peak at a month change). On winter Rate L it lowers
 that to the larger of 110% of contract power and today's peak so far, until the
-month's optimization charge plus today's pending overrun reaches the monthly
-cap. Below the limit, charging adds energy charges but no demand or
-optimization charge to the current month.
+month's optimization charges plus today's pending overrun reach the monthly
+cap. Under ``contract_power`` that sum is the settled, capped charge and the
+cap is the monthly rate times contract power. Under ``billing_overrun`` it is
+the uncapped sum of daily charges and the cap is the monthly rate times the
+billing peak's overrun. Below the limit, charging adds energy charges but no
+demand or optimization charge to the current month.
 
 Carry state and settlement
 --------------------------

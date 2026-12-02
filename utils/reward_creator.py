@@ -309,6 +309,131 @@ def battery_tariff_delta(
     return rewards, components
 
 
+def workload_lockstep(
+    params: dict, reward_config: dict
+) -> tuple[dict[str, float], dict[str, float]]:
+    """One environment's half of the lockstep workload reward.
+
+    The environment's month-cost increment is ``J_t = c̃_t + w_t + ρ_t``. c̃ is
+    the step's bill cost plus the change in the pending winter overrun charge,
+    ``c_t + Π_t − Π_{t−1}``, so the charge is booked when the peak causes it.
+    w is battery wear and ρ the refill cost, which is non-zero only at month
+    end. The workload reward is ``−scale·J_t − overdue_weight·o_t``, where o is
+    this step's overdue task count. Π is zero at the start and end of every
+    episode, so c̃ sums to the bill. A lockstep wrapper pays the training
+    environment's reward minus that of a reference run with the noop
+    workload. Cooling is a fixed hold and earns nothing here. When the battery
+    is a frozen actor it earns nothing either. When the battery learns beside
+    the workload agent (``lockstep.learn_battery``), the lockstep wrapper pays
+    both learners this same team reward, so each is judged on the facility
+    bill and overdue tasks and neither has a reward of its own.
+    """
+    required_params = (
+        "total_price_cost_this_step_c",
+        "pending_additional_c",
+        "previous_pending_additional_c",
+        "bat_degradation_cost_c",
+        "bat_terminal_soc_restore_grid_kwh",
+        "bat_terminal_soc_reference_price_c_per_kwh",
+        "ls_overdue_penalty",
+    )
+    values = {key: _finite_nonnegative(params[key], key) for key in required_params}
+    config = {
+        key: _finite_nonnegative(reward_config[key], f"reward.{key}")
+        for key in ("scale", "overdue_weight")
+    }
+    if config["scale"] == 0.0:
+        raise ValueError("reward.scale must be positive")
+
+    shaped_bill_c = (
+        values["total_price_cost_this_step_c"]
+        + values["pending_additional_c"]
+        - values["previous_pending_additional_c"]
+    )
+    wear_c = values["bat_degradation_cost_c"]
+    refill_c = (
+        values["bat_terminal_soc_restore_grid_kwh"]
+        * values["bat_terminal_soc_reference_price_c_per_kwh"]
+    )
+    cost_c = shaped_bill_c + wear_c + refill_c
+    overdue_tasks = values["ls_overdue_penalty"]
+    cost_reward = -config["scale"] * cost_c
+    overdue_penalty = config["overdue_weight"] * overdue_tasks
+
+    components = {
+        "lockstep_shaped_bill_c": shaped_bill_c,
+        "lockstep_wear_c": wear_c,
+        "lockstep_refill_c": refill_c,
+        "lockstep_cost_c": cost_c,
+        "lockstep_overdue_tasks": overdue_tasks,
+        "lockstep_cost_reward_component": cost_reward,
+        "lockstep_overdue_penalty_component": overdue_penalty,
+    }
+    rewards = {
+        "agent_ls": cost_reward - overdue_penalty,
+        "agent_dc": 0.0,
+        "agent_bat": 0.0,
+    }
+    return rewards, components
+
+
+def cooling_lockstep(
+    params: dict, reward_config: dict
+) -> tuple[dict[str, float], dict[str, float]]:
+    """One environment's half of the lockstep cooling reward.
+
+    The cost and overdue terms are those of ``workload_lockstep``. The cooling
+    reward adds two penalties: ``clamp_weight·k_t``, where k is 1 when the
+    requested setpoint fell outside the allowed band and was clamped, and
+    ``capacity_weight·q_t``, where q is 1 when the cooling load exceeded the
+    plant's available capacity. The workload is the in-environment rule and the
+    battery a frozen actor, so both earn nothing here. A lockstep wrapper pays
+    the training environment's reward minus that of a reference run in which
+    cooling holds the setpoint.
+    """
+    base_rewards, components = workload_lockstep(params, reward_config)
+    clamp_steps = _finite_nonnegative(
+        params["dc_constraint_violation"], "dc_constraint_violation"
+    )
+    capacity_steps = _finite_nonnegative(
+        params["dc_cooling_capacity_exceeded"], "dc_cooling_capacity_exceeded"
+    )
+    weights = {
+        key: _finite_nonnegative(reward_config[key], f"reward.{key}")
+        for key in ("clamp_weight", "capacity_weight")
+    }
+    clamp_penalty = weights["clamp_weight"] * clamp_steps
+    capacity_penalty = weights["capacity_weight"] * capacity_steps
+    components.update({
+        "lockstep_clamp_steps": clamp_steps,
+        "lockstep_capacity_steps": capacity_steps,
+        "lockstep_clamp_penalty_component": clamp_penalty,
+        "lockstep_capacity_penalty_component": capacity_penalty,
+    })
+    rewards = {
+        "agent_ls": 0.0,
+        "agent_dc": base_rewards["agent_ls"] - clamp_penalty - capacity_penalty,
+        "agent_bat": 0.0,
+    }
+    return rewards, components
+
+
+def trio_lockstep(
+    params: dict, reward_config: dict
+) -> tuple[dict[str, float], dict[str, float]]:
+    """One environment's half of the lockstep reward when all three agents learn.
+
+    The terms are those of ``cooling_lockstep``: cost, overdue, clamp and
+    capacity. Workload, cooling and battery share one team reward, so each
+    agent receives the same value. A lockstep wrapper pays the training
+    environment's reward minus that of a reference run with the workload noop,
+    the setpoint hold and a frozen battery.
+    """
+    cooling_rewards, components = cooling_lockstep(params, reward_config)
+    shared = cooling_rewards["agent_dc"]
+    return {"agent_ls": shared, "agent_dc": shared, "agent_bat": shared}, components
+
+
 def _finite_nonnegative(value: float, name: str) -> float:
     if isinstance(value, bool) or not np.isfinite(float(value)) or float(value) < 0.0:
         raise ValueError(f"{name} must be finite and non-negative")
