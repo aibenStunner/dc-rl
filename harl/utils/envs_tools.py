@@ -48,6 +48,13 @@ def get_shape_from_act_space(act_space):
 
 def _sustaindc_env(env_args):
     """The SustainDC environment for env_args: lockstep when the block is present."""
+    if 'pipeline_lockstep' in env_args:
+        # The pipeline environment replaces the lockstep one; the two blocks never mix.
+        if 'lockstep' in env_args:
+            raise ValueError('env_args holds both a lockstep and a pipeline_lockstep block; '
+                             'use one')
+        from harl.envs.sustaindc.pipeline_env import make_pipeline_env
+        return make_pipeline_env(env_args)
     if 'lockstep' in env_args:
         from harl.envs.sustaindc.lockstep import make_lockstep_env
         return make_lockstep_env(env_args)
@@ -119,6 +126,8 @@ def make_render_env(env_name, seed, env_args):
     
     if env_name == 'sustaindc':
         from harl.envs.sustaindc.harlsustaindc_env import HARLSustainDCEnv
+        if 'pipeline_lockstep' in env_args:
+            raise NotImplementedError('pipeline_lockstep environments have no render path')
         if 'lockstep' in env_args:
             raise NotImplementedError('lockstep environments have no render path')
         if 'month' in env_args:

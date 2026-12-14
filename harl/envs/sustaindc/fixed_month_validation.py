@@ -21,6 +21,7 @@ import torch
 from harl.envs.sustaindc.harlsustaindc_env import HARLSustainDCEnv
 from harl.envs.sustaindc.lockstep import make_lockstep_env
 from harl.envs.sustaindc.metrics import FacilityMetricAccumulator, build_trace_row, write_trace_csv
+from harl.envs.sustaindc.pipeline_env import make_pipeline_env
 from harl.envs.sustaindc.sequential import sequential_battery_index
 from sustaindc_env import EnvConfig
 from utils.managers.pricing.models.hydro_quebec import _MONTH_START_DAYS
@@ -136,8 +137,14 @@ def _validate_case(*, env_args, actors, recurrent_n, rnn_hidden_size, seed, even
     # when the battery learns too; otherwise the environment dispatches the frozen
     # battery itself. Either way it reports the training simulator.
     lockstep = "lockstep" in env_args
+    # A pipeline block validates its learners, which may be none: the actors are the
+    # learners in simulator order and the environment dispatches every other agent.
+    pipeline = "pipeline_lockstep" in env_args
     case_args = dict(env_args, episode_start_policy="calendar_month")
-    env = make_lockstep_env(case_args) if lockstep else HARLSustainDCEnv(case_args)
+    if pipeline:
+        env = make_pipeline_env(case_args)
+    else:
+        env = make_lockstep_env(case_args) if lockstep else HARLSustainDCEnv(case_args)
     try:
         observations, _, available_actions = env.reset(seed=seed, options={"init_day": case.init_day, "init_hour": 0})
         states = [np.zeros((1, recurrent_n, rnn_hidden_size), dtype=np.float32) for _ in actors]
@@ -172,6 +179,9 @@ def _validate_case(*, env_args, actors, recurrent_n, rnn_hidden_size, seed, even
             metrics.add(values)
             if lockstep and env.n_agents == 1:
                 actions = actions + [int(values["lockstep_battery_action"])]
+            if pipeline:
+                # The trace names all three agents' actions, the partners' included.
+                actions = [int(values["pipeline_actions"][name]) for name in agents]
             rows.append(build_trace_row(info=values, actions=actions, run_metadata={"event": event, "case": case.name, "start_day": case.init_day, "seed": seed, "step": step}, terminal=False, truncated=episode_done, agents=agents))
             if episode_done:
                 if step != expected_steps - 1 or not np.all(truncated_flags):

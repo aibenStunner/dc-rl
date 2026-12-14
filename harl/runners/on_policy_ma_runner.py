@@ -7,6 +7,9 @@ from harl.runners.on_policy_base_runner import OnPolicyBaseRunner
 class OnPolicyMARunner(OnPolicyBaseRunner):
     """Runner for on-policy MA algorithms."""
 
+    # train() skips every actor update while in_actor_warmup() holds.
+    supports_actor_warmup = True
+
     def train(self):
         """Training procedure for MAPPO."""
         actor_train_infos = []
@@ -34,7 +37,11 @@ class OnPolicyMARunner(OnPolicyBaseRunner):
             advantages = (advantages - mean_advantages) / (std_advantages + 1e-5)
 
         # update actors
-        if self.share_param:
+        if self.in_actor_warmup():
+            # Critic-only update: every actor stays where it is and, as in the
+            # HA runner, reports an empty dict under its own agent index.
+            actor_train_infos = [{} for _ in range(self.num_agents)]
+        elif self.share_param:
             actor_train_info = self.actor[0].share_param_train(
                 self.actor_buffer, advantages.copy(), self.num_agents, self.state_type
             )

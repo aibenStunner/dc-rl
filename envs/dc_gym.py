@@ -7,6 +7,7 @@ from gymnasium import spaces
 
 import envs.datacenter as DataCenter
 import envs.sourced_cooling_plant as sourced_cooling_plant
+import envs.water_cooled_plant as water_cooled_plant
 import envs.electrical_losses as electrical_losses
 from utils import reward_creator
 
@@ -55,6 +56,9 @@ class dc_gymenv(gym.Env):
         self.seed = seed
         self.add_cpu_usage = add_cpu_usage
         self.ambient_temp = 20
+        # Outdoor wet bulb, set with the dry bulb by set_ambient_temp; only the cooling-tower
+        # plant reads it.
+        self.wet_bulb = None
         self.scale_obs = False
         self.obs_max = []
         self.obs_min = []
@@ -185,8 +189,10 @@ class dc_gymenv(gym.Env):
             unmet_cooling_w = plant.unmet_cooling_w
         capacity_exceeded = float(unmet_cooling_w > 1e-6 * max(self.CRAC_Cooling_load, 1.0))
 
-        # The air-cooled plant has no evaporative cooling-tower water use.
-        self.water_usage = 0.0
+        # The air-cooled plant has no evaporative cooling-tower water use. The cooling-tower
+        # plant reports its makeup water, evaporation plus drift plus blowdown, in litres per step.
+        water = getattr(plant, 'water', None)
+        self.water_usage = 0.0 if water is None else water.makeup_l
 
         # calculate reward
         self.reward = 0
@@ -225,10 +231,13 @@ class dc_gymenv(gym.Env):
             'dc_water_usage': self.water_usage,
         }
         if plant is not None:
-            # In sourced mode the CT slot holds the dry-cooler economizer fan.
+            # In sourced mode the CT slot holds the heat-rejection fan: the dry-cooler economizer
+            # fan, or the cooling tower's fan (and the CT pump slot its condenser pump).
+            tower = isinstance(plant, water_cooled_plant.WaterCooledPlantResult)
+            heat_rejection_fan_w = plant.tower_fan_w if tower else plant.dry_cooler_fan_w
             self.info.update({
                 'dc_crah_fan_power_kW': plant.crah_fan_w / 1e3,
-                'dc_economizer_fan_power_kW': plant.dry_cooler_fan_w / 1e3,
+                'dc_economizer_fan_power_kW': heat_rejection_fan_w / 1e3,
                 'dc_economizer_on': plant.economizer_on,
                 'dc_free_cooling_fraction': plant.free_cooling_fraction,
                 'dc_crah_flow_fraction': plant.crah_flow_fraction,
@@ -239,6 +248,17 @@ class dc_gymenv(gym.Env):
                 'dc_chw_return_temp_c': plant.chw_return_c,
                 'dc_chw_flow_fraction': plant.chw_flow_fraction,
             })
+            if tower:
+                # dc_water_usage above is the makeup water; these are its parts, in litres.
+                self.info.update({
+                    'dc_heat_rejected_kW': plant.heat_rejected_w / 1e3,
+                    'dc_wet_bulb_temp_c': plant.wet_bulb_c,
+                    'dc_tower_leaving_water_temp_c': plant.tower_leaving_c,
+                    'dc_condenser_leaving_water_temp_c': plant.condenser_leaving_c,
+                    'dc_water_evaporation_l': plant.water.evaporation_l,
+                    'dc_water_drift_l': plant.water.drift_l,
+                    'dc_water_blowdown_l': plant.water.blowdown_l,
+                })
         loss = self._electrical_loss(data_center_total_ITE_Load)
         if loss is not None:
             # The meter also carries the electrical distribution losses.
@@ -303,8 +323,15 @@ class dc_gymenv(gym.Env):
         design = getattr(self.DC_Config, 'cooling_plant_design', None)
         if design is not None:
             airflow = float(sum(rack.get_total_rack_fan_v() for rack in self.dc.racks_list))
-            plant = sourced_cooling_plant.evaluate_plant(
-                design, setpoint, self.ambient_temp, data_center_total_ITE_Load, airflow)
+            if isinstance(design, water_cooled_plant.WaterCooledPlantDesign):
+                if self.wet_bulb is None:
+                    raise RuntimeError('the cooling-tower plant needs the outdoor wet-bulb '
+                                       'temperature: call set_ambient_temp(dry_bulb, wet_bulb) first')
+                plant = water_cooled_plant.evaluate_water_cooled_plant(
+                    design, setpoint, self.wet_bulb, data_center_total_ITE_Load, airflow)
+            else:
+                plant = sourced_cooling_plant.evaluate_plant(
+                    design, setpoint, self.ambient_temp, data_center_total_ITE_Load, airflow)
             return (rackwise_cpu_pwr, rackwise_itfan_pwr, rackwise_outlet_temp,
                     data_center_total_ITE_Load, plant.hvac_tuple(), plant)
 

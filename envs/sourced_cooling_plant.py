@@ -2,6 +2,10 @@
 
 Selected with ``cooling_plant: {model: sourced}``. The default ``legacy``
 model keeps the original ``DataCenter.calculate_HVAC_power`` path unchanged.
+``cooling_plant.heat_rejection`` (default ``dry_cooler``, this plant) can switch
+a sourced plant to the water-cooled plant of ``envs/water_cooled_plant.py``,
+which shares this module's CRAH fan, chilled-water loop, pump, chiller count
+and constants; this module's own equations do not change with the key.
 
 Plant boundary, per interval (steady state, 15-minute average):
 
@@ -97,6 +101,12 @@ ENERGYPLUS_FLUID_COOLER_FAN_W_PER_W = 0.0105
 ECONOMIZER_MODES = ('auto', 'on', 'off')
 COOLING_PLANT_MODELS = ('legacy', 'sourced')
 DRY_COOLER_FAN_BASES = ('code_minimum', 'energyplus_autosize')
+# Heat rejection under model 'sourced': 'dry_cooler' is the air-cooled plant above,
+# 'cooling_tower' the water-cooled plant in envs/water_cooled_plant.py.
+HEAT_REJECTION_MODES = ('dry_cooler', 'cooling_tower')
+# Cooling-tower blowdown: the tower's cycles of concentration, E+ IDD default 3.0, minimum
+# 2.0 (sources table row 44, 45; report 2026-12-12-water-cooled-plant-sources.md).
+MIN_CYCLES_OF_CONCENTRATION = 2.0
 COOLING_PLANT_DEFAULTS = {
     'model': 'legacy',
     'crah_fan_w_per_cfm': 0.75,
@@ -108,6 +118,11 @@ COOLING_PLANT_DEFAULTS = {
     # 'legacy' keeps the original HVAC equations; 'plant' uses the runtime
     # plant, which differs only under model 'sourced'.
     'sizing_hvac': 'legacy',
+    # 'dry_cooler' keeps the air-cooled plant exactly; 'cooling_tower' selects the
+    # water-cooled plant and needs model 'sourced'.
+    'heat_rejection': 'dry_cooler',
+    # Used only by 'cooling_tower', where it sets blowdown.
+    'cycles_of_concentration': 3.0,
 }
 SIZING_HVAC_MODES = ('legacy', 'plant')
 _FLOW_CLAMP_TOL = 1e-9
@@ -424,4 +439,16 @@ def resolve_cooling_plant(cfg):
     sizing = merged['sizing_hvac']
     if not isinstance(sizing, str) or sizing not in SIZING_HVAC_MODES:
         raise ValueError(f'cooling_plant.sizing_hvac must be one of {SIZING_HVAC_MODES}')
+    heat_rejection = merged['heat_rejection']
+    if not isinstance(heat_rejection, str) or heat_rejection not in HEAT_REJECTION_MODES:
+        raise ValueError(f'cooling_plant.heat_rejection must be one of {HEAT_REJECTION_MODES}')
+    cycles = merged['cycles_of_concentration']
+    if (isinstance(cycles, bool) or not isinstance(cycles, numbers.Real)
+            or not math.isfinite(cycles) or cycles < MIN_CYCLES_OF_CONCENTRATION):
+        raise ValueError('cooling_plant.cycles_of_concentration must be a finite number of at least '
+                         f'{MIN_CYCLES_OF_CONCENTRATION}')
+    if heat_rejection == 'cooling_tower' and merged['model'] != 'sourced':
+        raise ValueError("cooling_plant.heat_rejection 'cooling_tower' needs cooling_plant.model "
+                         "'sourced': the legacy plant has no water-cooled variant and keeps "
+                         'reporting 0 water')
     return merged

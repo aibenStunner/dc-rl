@@ -36,7 +36,7 @@ class OffPolicyBufferFP(OffPolicyBufferBase):
         self.terms = np.full((self.buffer_size, self.num_agents, 1), False)
 
     def sample(self):
-        """Sample data for training.
+        r"""Sample data for training.
         
         Returns:
             sp_share_obs: (n_agents \* batch_size, \*dim)
@@ -164,6 +164,8 @@ class OffPolicyBufferFP(OffPolicyBufferBase):
         self.unfinished_index = (
             self.idx - np.arange(self.n_rollout_threads) - 1 + self.cur_size
         ) % self.cur_size
-        self.end_flag = self.dones.copy().squeeze()  # FP: (batch_size, n_agents)
+        # FP: (buffer_size, n_agents). Squeeze only the trailing flag axis: a bare squeeze()
+        # also dropped the agent axis of a single learner, which next() and sample() index.
+        self.end_flag = self.dones.copy().squeeze(-1)
         self.end_flag[self.unfinished_index, :] = True
 

@@ -14,6 +14,9 @@ from utils.utils_cf import get_init_day
 import envs.datacenter as DataCenter
 from envs.sourced_cooling_plant import (build_plant_design, evaluate_plant, resolve_cooling_plant,
                                         sizing_points)
+from envs.water_cooled_plant import (MONTREAL_EVAPORATION_WET_BULB_C, MONTREAL_SIZING_WET_BULB_C,
+                                     WaterCooledPlantResult, build_water_cooled_design,
+                                     evaluate_water_cooled_plant)
 from envs.electrical_losses import build_electrical_design, electrical_loss, resolve_electrical
 from utils.dc_config_reader import DC_Config
 
@@ -96,10 +99,14 @@ def make_bat_fwd_env(month,
 
 def _sourced_hvac_w(result):
     """Metered HVAC power of one sourced plant result, W."""
+    if isinstance(result, WaterCooledPlantResult):
+        return (result.crah_fan_w + result.tower_fan_w + result.chiller_power_w + result.pump_w
+                + result.condenser_pump_w)
     return result.crah_fan_w + result.dry_cooler_fan_w + result.chiller_power_w + result.pump_w
 
 
-def _size_scaling(config, target_mw, min_temp, max_temp, ambient, electrical=None, plant=None):
+def _size_scaling(config, target_mw, min_temp, max_temp, ambient, electrical=None, plant=None,
+                  design_wet_bulbs=None):
     """Calibrate a deterministic cyclic layout to the target rating.
 
     By default each candidate is rated at full utilization and the maximum
@@ -110,6 +117,10 @@ def _size_scaling(config, target_mw, min_temp, max_temp, ambient, electrical=Non
     the setpoint grid at the design ambient, so the rating matches the
     runtime meter under the sourced plant.
 
+    With heat_rejection 'cooling_tower' the same applies to the water-cooled plant,
+    sized and rated at the design wet bulb of ``design_wet_bulbs`` (sizing wet bulb, then
+    the 0.4% evaporation wet bulb for the tower approach) instead of the design ambient.
+
     With an electrical model on (resolved settings), each candidate's rating
     also counts the electrical losses, with the electrical path sized to its
     full IT load at the maximum setpoint as at runtime.
@@ -117,6 +128,7 @@ def _size_scaling(config, target_mw, min_temp, max_temp, ambient, electrical=Non
     losses_on = electrical is not None and electrical['model'] != 'none'
     plant_sizing = (plant is not None and plant['model'] == 'sourced'
                     and plant['sizing_hvac'] == 'plant')
+    tower_sizing = plant_sizing and plant['heat_rejection'] == 'cooling_tower'
     plant_worst = {}
 
     def overhead_w(it):
@@ -173,19 +185,36 @@ def _size_scaling(config, target_mw, min_temp, max_temp, ambient, electrical=Non
         it = sum(cpu) + sum(fan)
         if plant_sizing:
             points = sizing_points(config, min_temp, max_temp)
-            design = build_plant_design(points, ambient,
-                                        crah_fan_w_per_cfm=plant['crah_fan_w_per_cfm'],
-                                        dry_cooler_fan_basis=plant['dry_cooler_fan_basis'])
+            if tower_sizing:
+                sizing_wet_bulb, evaporation_wet_bulb = design_wet_bulbs
+                design = build_water_cooled_design(
+                    points, sizing_wet_bulb, evaporation_wet_bulb,
+                    crah_fan_w_per_cfm=plant['crah_fan_w_per_cfm'],
+                    cycles_of_concentration=plant['cycles_of_concentration'])
+
+                def run_plant(sp, it_sp, airflow):
+                    return evaluate_water_cooled_plant(design, sp, sizing_wet_bulb, it_sp, airflow)
+            else:
+                design = build_plant_design(points, ambient,
+                                            crah_fan_w_per_cfm=plant['crah_fan_w_per_cfm'],
+                                            dry_cooler_fan_basis=plant['dry_cooler_fan_basis'])
+
+                def run_plant(sp, it_sp, airflow):
+                    return evaluate_plant(design, sp, ambient, it_sp, airflow)
             electrical_design = build_electrical_design(electrical, it) if losses_on else None
             rows = []
             for sp, it_sp, airflow in points:
-                r = evaluate_plant(design, sp, ambient, it_sp, airflow)
+                r = run_plant(sp, it_sp, airflow)
                 loss = electrical_loss(electrical_design, it_sp).total_w if losses_on else 0.0
                 rows.append((it_sp + _sourced_hvac_w(r) + loss, sp, it_sp, r, loss))
             # The first maximum, so ties resolve to the lowest setpoint.
             total, sp, it_sp, r, loss = max(rows, key=lambda row: row[0])
-            result = (total, it_sp, r.dry_cooler_fan_w, r.chiller_power_w, r.crah_fan_w,
-                      r.pump_w, 0.0)
+            if tower_sizing:
+                result = (total, it_sp, r.tower_fan_w, r.chiller_power_w, r.crah_fan_w,
+                          r.pump_w, r.condenser_pump_w)
+            else:
+                result = (total, it_sp, r.dry_cooler_fan_w, r.chiller_power_w, r.crah_fan_w,
+                          r.pump_w, 0.0)
             plant_worst[key] = (sp, loss)
         else:
             return_temp = DataCenter.calculate_avg_CRAC_return_temp(config.RACK_RETURN_APPROACH_TEMP_LIST, outlet)
@@ -261,8 +290,9 @@ def _size_scaling(config, target_mw, min_temp, max_temp, ambient, electrical=Non
             'caveat': 'Modeled design rating, not a cap or independently validated site demand; all computed cooling equipment is included in the meter.'}
     if plant_sizing:
         # crac_setpoint_c is the worst full-load setpoint; tower_fan_mw holds
-        # the dry-cooler fan, compressor_mw the chillers and cw_pump_mw the
-        # chilled-water pumps, the same slots the runtime info uses.
+        # the dry-cooler fan (the tower fan under heat_rejection cooling_tower),
+        # compressor_mw the chillers, cw_pump_mw the chilled-water pumps and
+        # ct_pump_mw the condenser pumps, the same slots the runtime info uses.
         worst_setpoint, loss = plant_worst[best]
         metadata['crac_setpoint_c'] = worst_setpoint
         metadata['sizing_hvac'] = 'plant'
@@ -315,7 +345,11 @@ def make_dc_pyeplus_env(month : int = 1,
             sizing and observation ranges. sizing_hvac 'plant' under model
             'sourced' rates scaling sizing and sets the HVAC and power bounds
             with the sourced plant itself, so the rating and bounds match the
-            runtime meter; under model 'legacy' it changes nothing.
+            runtime meter; under model 'legacy' it changes nothing. With
+            heat_rejection 'cooling_tower' (model 'sourced' only, Montreal only)
+            the plant is the water-cooled plant of envs.water_cooled_plant,
+            sized at the EPW maximum wet bulb instead of the design ambient,
+            and the step reports its makeup water as dc_water_usage.
         electrical (mapping, optional): electrical loss settings, see
             envs.electrical_losses. None or model 'none' keeps the meter at IT
             plus cooling, with ranges, bounds and sizing unchanged. Model
@@ -388,9 +422,15 @@ def make_dc_pyeplus_env(month : int = 1,
     # under-sizes the chiller and cooling tower, so the modeled facility can
     # no longer meet its electrical rating at hot weather.
 
+    # The cooling-tower plant is sized at the EPW maximum wet bulb, as the air-cooled plant is
+    # sized at the EPW maximum dry bulb. Only Montreal has a sourced value.
+    design_wet_bulbs = None
     if 'QC'.lower() in location.lower() or 'MONTREAL'.lower() in location.lower():
         # Montreal-Trudeau TMYx: maximum dry-bulb 33.0 C, 99th percentile 29.0 C.
         max_amb_temperature = 33.0
+        # Maximum wet bulb 26.24 C, and the 0.4% evaporation design wet bulb 23.5 C that sets
+        # the tower approach (envs/water_cooled_plant.py).
+        design_wet_bulbs = (MONTREAL_SIZING_WET_BULB_C, MONTREAL_EVAPORATION_WET_BULB_C)
     elif 'NY'.lower() in location.lower():
         max_amb_temperature = 30.0
     elif 'AZ'.lower() in location.lower():
@@ -401,10 +441,14 @@ def make_dc_pyeplus_env(month : int = 1,
         print('WARNING, using default values for chiller sizing...')
         max_amb_temperature = 50.0
 
+    if plant_cfg['heat_rejection'] == 'cooling_tower' and design_wet_bulbs is None:
+        raise ValueError(f"cooling_plant.heat_rejection 'cooling_tower' has a sourced design wet bulb "
+                         f"only for Montreal; location {location!r} has none")
     if facility_sizing_mode == 'scaling':
         sizing_metadata = _size_scaling(dc_config, datacenter_capacity_mw, min_temp,
                                            max_temp, max_amb_temperature,
-                                           electrical=elec_cfg, plant=plant_cfg)
+                                           electrical=elec_cfg, plant=plant_cfg,
+                                           design_wet_bulbs=design_wet_bulbs)
     else:
         sizing_metadata = {'mode': 'legacy'}
     dc_config.sizing_metadata = sizing_metadata
@@ -414,10 +458,16 @@ def make_dc_pyeplus_env(month : int = 1,
     plant_points = None
     if plant_cfg['model'] == 'sourced':
         plant_points = sizing_points(dc_config, min_temp, max_temp)
-        dc_config.cooling_plant_design = build_plant_design(
-            plant_points, max_amb_temperature,
-            crah_fan_w_per_cfm=plant_cfg['crah_fan_w_per_cfm'],
-            dry_cooler_fan_basis=plant_cfg['dry_cooler_fan_basis'])
+        if plant_cfg['heat_rejection'] == 'cooling_tower':
+            dc_config.cooling_plant_design = build_water_cooled_design(
+                plant_points, design_wet_bulbs[0], design_wet_bulbs[1],
+                crah_fan_w_per_cfm=plant_cfg['crah_fan_w_per_cfm'],
+                cycles_of_concentration=plant_cfg['cycles_of_concentration'])
+        else:
+            dc_config.cooling_plant_design = build_plant_design(
+                plant_points, max_amb_temperature,
+                crah_fan_w_per_cfm=plant_cfg['crah_fan_w_per_cfm'],
+                dry_cooler_fan_basis=plant_cfg['dry_cooler_fan_basis'])
     else:
         dc_config.cooling_plant_design = None
     if elec_cfg['model'] != 'none':
@@ -470,11 +520,18 @@ def make_dc_pyeplus_env(month : int = 1,
     hvac_max_load = crac_fan_load + chiller_max_load + chilled_water_pump_w
     if plant_cfg['model'] == 'sourced' and plant_cfg['sizing_hvac'] == 'plant':
         # The runtime plant's HVAC bound: its largest full-load draw at the
-        # design ambient over the setpoint grid.
-        hvac_max_load = max(
-            _sourced_hvac_w(evaluate_plant(dc_config.cooling_plant_design, sp,
-                                           max_amb_temperature, it_sp, airflow))
-            for sp, it_sp, airflow in plant_points)
+        # design ambient (the design wet bulb for the cooling-tower plant) over
+        # the setpoint grid.
+        if plant_cfg['heat_rejection'] == 'cooling_tower':
+            hvac_max_load = max(
+                _sourced_hvac_w(evaluate_water_cooled_plant(dc_config.cooling_plant_design, sp,
+                                                            design_wet_bulbs[0], it_sp, airflow))
+                for sp, it_sp, airflow in plant_points)
+        else:
+            hvac_max_load = max(
+                _sourced_hvac_w(evaluate_plant(dc_config.cooling_plant_design, sp,
+                                               max_amb_temperature, it_sp, airflow))
+                for sp, it_sp, airflow in plant_points)
     electrical_design = dc_config.electrical_design
     if electrical_design is not None:
         # Losses rise with IT load, so the IT extremes bound them.

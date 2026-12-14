@@ -1,5 +1,7 @@
 Eplus-env-datacenter-mixed-continuous*/
 results/
+tests/fixtures/pipeline/
+tests/fixtures/water_cooled_plant
 __pycache__/
 *.out
 *.pyc

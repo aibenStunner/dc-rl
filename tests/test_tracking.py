@@ -146,6 +146,48 @@ def test_enabled_writer_mirrors_finite_scalars_and_finishes_once():
             sys.modules["wandb"] = old_wandb
 
 
+def test_optional_name_and_job_type_keys_reach_init_and_default_unchanged():
+    # Absent, the run is named after its directory and its job type is the caller's,
+    # exactly as before the keys existed, and normalization adds nothing.
+    assert "name" not in normalize_wandb_config({}) and "job_type" not in normalize_wandb_config({})
+    for bad in ("", 3):
+        for key in ("name", "job_type"):
+            try:
+                normalize_wandb_config({"wandb": {key: bad}})
+            except ValueError as exc:
+                assert key in str(exc)
+            else:
+                raise AssertionError(f"{key}={bad!r} must be refused")
+    old_wandb = sys.modules.get("wandb")
+    try:
+        for extra, want_name, want_job in (
+            ({}, None, "train"),
+            ({"name": "prior-battery-happo-s1", "job_type": "prior-battery"},
+             "prior-battery-happo-s1", "prior-battery"),
+        ):
+            fake_wandb = FakeWandb()
+            sys.modules["wandb"] = fake_wandb
+            with tempfile.TemporaryDirectory() as directory:
+                args = _args({"enabled": True, "mode": "offline", "failure_policy": "error", **extra})
+                writer = create_tracking_writer(
+                    tensorboard_writer=FakeTensorBoardWriter(), run_dir=directory, **args
+                )
+                writer.close()
+                init = fake_wandb.init_calls[0]
+                assert init["name"] == (want_name or Path(directory).name)
+                assert init["job_type"] == want_job
+                status = json.loads(
+                    (Path(directory) / "tracking_status.json").read_text(encoding="utf-8")
+                )
+                assert status["run_name"] == init["name"]
+                assert status["job_type"] == want_job
+    finally:
+        if old_wandb is None:
+            sys.modules.pop("wandb", None)
+        else:
+            sys.modules["wandb"] = old_wandb
+
+
 def test_artifact_upload_uses_existing_files_only():
     fake_wandb = FakeWandb()
     old_wandb = sys.modules.get("wandb")

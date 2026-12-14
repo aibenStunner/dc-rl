@@ -23,6 +23,9 @@ class MetricSpec:
     required_in_targeted_mode: bool = False
 
 
+# SustainDC advances in 15-minute intervals; its power values are kW over that interval.
+_STEP_HOURS = 0.25
+
 _SUM_SPECS = (
     MetricSpec("energy_cost_this_step_c", "tariff/cost/energy_c", "sum"),
     MetricSpec("demand_charge_increment_c", "tariff/cost/demand_increment_c", "sum"),
@@ -182,6 +185,7 @@ CONSOLE_SUMMARY_GROUPS: tuple[tuple[str, str, tuple[tuple[str, str, str], ...]],
             ("carbon/emissions_kg", "co2", "kg"),
             ("carbon/grid_intensity_g_per_kwh", "CI", "g/kWh"),
             ("water/liters", "water", "L"),
+            ("water/wue_l_per_it_kwh", "WUE", "L/kWh"),
         ),
     ),
     (
@@ -309,6 +313,7 @@ class FacilityMetricAccumulator:
                                   ("outlet_setpoint", "dc_int_temperature", "dc_thermal_limit_c"),
                                   ("carbon_grid", "bat_CO2_footprint", "bat_grid_import_kwh"),
                                   ("water_grid", "dc_water_usage", "bat_grid_import_kwh"),
+                                  ("wue", "dc_water_usage", "dc_ITE_total_power_kW"),
                                   ("pv_self", "pv_self_consumed_kwh", "pv_ac_kwh"),
                                   ("pv_curtail", "pv_curtailed_kwh", "pv_ac_kwh")):
             if _finite_real(info.get(left)) and _finite_real(info.get(right)):
@@ -362,6 +367,10 @@ class FacilityMetricAccumulator:
         for name, suffix in (("carbon_grid", "carbon/emissions_g_per_grid_import_kwh"), ("water_grid", "water/liters_per_grid_import_kwh"), ("pv_self", "pv/self_consumption_fraction"), ("pv_curtail", "pv/curtailment_fraction")):
             p = pair(name)
             if p and p[1] > 0: put(suffix, p[0] / p[1])
+        # Water use effectiveness: litres of makeup water per kWh of IT energy, the IT power
+        # summed over the intervals times the interval length.
+        p = pair("wue")
+        if p and p[1] > 0: put("water/wue_l_per_it_kwh", p[0] / (p[1] * _STEP_HOURS))
         st = self._stats.get("carbon/emissions_g")
         if st: put("carbon/emissions_kg", st[0] / 1000)
         agent_sums = []
@@ -436,7 +445,8 @@ _TRACE_PREFIXES = (
         "dc_wiring_loss_kW", "dc_switchgear_loss_kW", "dc_generator_loss_kW",
         "dc_lighting_kW",
     )),
-    ("water/", ("dc_water_usage",)),
+    ("water/", ("dc_water_usage", "dc_water_evaporation_l", "dc_water_drift_l",
+                "dc_water_blowdown_l")),
     ("carbon/", ("bat_avg_CI", "bat_CO2_footprint")),
 )
 

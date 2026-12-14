@@ -1,5 +1,6 @@
 """Behavioral tests for the workload trace manager."""
 import sys
+import tempfile
 from pathlib import Path
 
 import numpy as np
@@ -10,11 +11,11 @@ if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
 from tests._harness import run_module_tests
+from utils.managers import workload_manager
 from utils.managers.workload_manager import Workload_Manager
 
 
 _DEFAULT = _REPO_ROOT / "data" / "Workload" / "Alibaba_CPU_Data_Hourly_1.csv"
-_SECOND = _REPO_ROOT / "data" / "Workload" / "Alibaba_CPU_Data_Hourly_2.csv"
 
 
 def test_default_trace_expands_hourly_source_to_quarter_hourly():
@@ -27,11 +28,33 @@ def test_default_trace_expands_hourly_source_to_quarter_hourly():
     assert np.isclose(manager.original_data[1], expected_first_interior)
 
 
+def _synthetic_manager(cpu_load, name="synthetic_second_trace.csv"):
+    """A manager over a synthetic trace in a temporary tree, named as a second source is named.
+
+    The manager reads ``<PATH>/data/Workload/<workload_filename>``, so the test points the module's ``PATH`` at the
+    temporary tree for this one construction. No trace under the repository's own data folder is read.
+    """
+    with tempfile.TemporaryDirectory() as tmp:
+        folder = Path(tmp) / "data" / "Workload"
+        folder.mkdir(parents=True)
+        pd.DataFrame({"cpu_load": cpu_load}).to_csv(folder / name, index=False)
+        original = workload_manager.PATH
+        workload_manager.PATH = tmp
+        try:
+            return Workload_Manager(workload_filename=name)
+        finally:
+            workload_manager.PATH = original
+
+
 def test_named_source_and_timezone_shift_select_and_roll_series():
     default = Workload_Manager()
-    named = Workload_Manager(workload_filename=_SECOND.name)
+    hours = np.arange(8760)
+    synthetic = 0.25 + 0.5 * (hours % 24) / 23.0
+    named = _synthetic_manager(synthetic)
     shifted = Workload_Manager(timezone_shift=1)
     assert not np.array_equal(default.original_data, named.original_data)
+    assert named.original_data[0] == synthetic[0] and named.original_data[-1] == synthetic[-1]
+    assert np.isclose(named.original_data[1], synthetic[0] + (synthetic[1] - synthetic[0]) * 8760 / 35039)
     assert np.array_equal(shifted.original_data, np.roll(default.original_data, -4))
 
 

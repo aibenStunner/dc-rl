@@ -530,14 +530,6 @@ def test_render_feeds_the_battery_actor_the_mid_step_observation():
     assert np.array_equal(log[4][1][:, 0], np.array([1, 0, 2]))
 
 
-def test_off_policy_runner_rejects_current_timing():
-    from harl.runners.off_policy_base_runner import OffPolicyBaseRunner
-
-    _expect(NotImplementedError, "observation_timing 'current'", OffPolicyBaseRunner,
-            {'env': 'sustaindc', 'algo': 'hasac', 'exp_name': 'test'}, {},
-            {'battery': {'observation_timing': 'current'}})
-
-
 # ------------------------------------------------------------------- evaluators
 
 class _RecordingActor:

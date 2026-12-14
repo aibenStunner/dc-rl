@@ -24,3 +24,5 @@ In this section we will see how to modify the configuration files, external data
    customweather
    custompricing
    customreward
+   pipeline
+   water_cooled_plant

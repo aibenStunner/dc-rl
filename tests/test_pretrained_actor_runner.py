@@ -123,7 +123,8 @@ def _refusal(registry, args, algo_args, env_args, algo='happo'):
 def _train(root):
     """Run the tiny job under ``root`` and write ``root/record.json``."""
     from harl.envs.sustaindc.fixed_month_validation import ValidationCase
-    from harl.runners import RUNNER_REGISTRY, on_policy_base_runner as base_module
+    from harl.runners import RUNNER_REGISTRY, validation_mixin as validation_module
+    from harl.runners.on_policy_base_runner import OnPolicyBaseRunner
     from harl.runners.on_policy_ha_runner import OnPolicyHARunner
     from tests.test_lockstep_env import _load_yaml, _m_args, _write_frozen
 
@@ -185,7 +186,7 @@ def _train(root):
     OnPolicyHARunner.train = train
 
     save_dir = Path(runner.save_dir)
-    real_validate = base_module.validate_fixed_months
+    real_validate = validation_module.validate_fixed_months
 
     def validate(**kwargs):
         record['validations'].append({
@@ -196,7 +197,7 @@ def _train(root):
             'exports': sorted(path.name for path in save_dir.glob('*.pt'))})
         return real_validate(**dict(kwargs, cases=(ValidationCase('february', _FEBRUARY_FIRST_DAY),)))
 
-    base_module.validate_fixed_months = validate
+    validation_module.validate_fixed_months = validate
     try:
         runner.run()
     finally:
@@ -220,10 +221,11 @@ def _train(root):
         'warmup_without_validation': _refusal(
             RUNNER_REGISTRY, dict(args, exp_name='refuse-warmup'),
             _algo_args(root / 'results', entries, threads=1, validation=False), env_args),
-        # mappo's train() updates its actors, so it cannot honour a critic-only warm-up.
+        # The base runner's train() is abstract and declares no warm-up support,
+        # so it stands in for any runner that cannot honour a critic-only warm-up.
         'warmup_on_unsupported_runner': _refusal(
-            RUNNER_REGISTRY, dict(args, algo='mappo', exp_name='refuse-unsupported'),
-            _algo_args(root / 'results', entries, threads=1), env_args, algo='mappo'),
+            {'happo': OnPolicyBaseRunner}, dict(args, exp_name='refuse-unsupported'),
+            _algo_args(root / 'results', entries, threads=1), env_args),
     }
     (root / 'record.json').write_text(json.dumps(record))
 
@@ -446,7 +448,7 @@ def test_runner_classes_declare_whether_they_skip_actor_updates():
     from harl.runners.on_policy_ha_runner import OnPolicyHARunner
     from harl.runners.on_policy_ma_runner import OnPolicyMARunner
     assert OnPolicyHARunner.supports_actor_warmup is True
-    assert OnPolicyMARunner.supports_actor_warmup is False
+    assert OnPolicyMARunner.supports_actor_warmup is True
     assert OnPolicyBaseRunner.supports_actor_warmup is False
 
 
@@ -557,22 +559,25 @@ def test_the_warmup_window_is_updates_one_to_the_setting():
 
 def test_a_warmup_report_records_whether_the_gates_would_pass():
     import harl.runners.on_policy_base_runner as base_module
+    import harl.runners.validation_mixin as validation_module
     from harl.envs.sustaindc.fixed_month_validation import ValidationResult
-    real = base_module.validate_fixed_months
-    base_module.validate_fixed_months = lambda **kwargs: ValidationResult(
+    real = validation_module.validate_fixed_months
+    validation_module.validate_fixed_months = lambda **kwargs: ValidationResult(
         event=kwargs['event'], cases=(), aggregate={'episode/terminal/soc_restore_grid_kwh': 5.0})
     try:
         for cap, expected in ((1.0, False), (10.0, True)):
             with tempfile.TemporaryDirectory() as directory:
-                stub = _bare_runner(
+                # A runner built without __init__, so the mixin's own hooks and helpers are present.
+                stub = base_module.OnPolicyBaseRunner.__new__(base_module.OnPolicyBaseRunner)
+                vars(stub).update(
                     warmup_event=0, save_dir=directory, env_args={}, actor=[], recurrent_n=1, rnn_hidden_size=64,
                     algo_args={'seed': {'seed': 7}},
                     fixed_validation={'seed': 102, 'max_terminal_soc_restore_grid_kwh': cap})
-                base_module.OnPolicyBaseRunner._run_warmup_validation(stub)
+                stub._run_warmup_validation()
                 report = json.loads((Path(directory) / 'warmup' / 'event-1' / 'validation.json').read_text())
                 assert report['event'] == 1 and report['eligible'] is expected, (cap, report)
     finally:
-        base_module.validate_fixed_months = real
+        validation_module.validate_fixed_months = real
 
 
 if __name__ == '__main__':

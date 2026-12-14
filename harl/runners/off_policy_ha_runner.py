@@ -61,9 +61,14 @@ class OffPolicyHARunner(OffPolicyBaseRunner):
                 next_actions.append(
                     self.actor[agent_id].get_target_actions(sp_next_obs[agent_id])
                 )
+            critic_actions = sp_actions
+            if self.args["algo"] != "had3qn":
+                # haddpg and hatd3: under FP, one joint-action row per critic view. had3qn's
+                # critic repeats them inside its own train.
+                critic_actions, next_actions = self._fp_joint_actions(sp_actions, next_actions)
             self.critic.train(
                 sp_share_obs,
-                sp_actions,
+                critic_actions,
                 sp_reward,
                 sp_done,
                 sp_term,
@@ -75,7 +80,13 @@ class OffPolicyHARunner(OffPolicyBaseRunner):
         sp_valid_transition = torch.tensor(sp_valid_transition, device=self.device)
         if self.total_it % self.policy_freq == 0:
             # train actors
-            if self.args["algo"] == "hasac":
+            if self.in_actor_warmup():
+                # D7 warm-up: only the critics and their targets train. hasac's actors
+                # and both temperatures, each agent's alpha and the critic's, stay;
+                # haddpg's and hatd3's actors and target policies stay. had3qn has no
+                # warm-up, so it never takes this branch.
+                pass
+            elif self.args["algo"] == "hasac":
                 actions = []
                 logp_actions = []
                 with torch.no_grad():
@@ -223,7 +234,7 @@ class OffPolicyHARunner(OffPolicyBaseRunner):
                         actions[agent_id] = self.actor[agent_id].get_actions(
                             sp_obs[agent_id], False
                         )
-                        actions_t = torch.cat(actions, dim=-1)
+                        actions_t = self._fp_policy_actions(torch.cat(actions, dim=-1))
                         value_pred = self.critic.get_values(sp_share_obs, actions_t)
                         actor_loss = -torch.mean(value_pred)
                         self.actor[agent_id].actor_optimizer.zero_grad()

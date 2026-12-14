@@ -147,7 +147,7 @@ def _validation_runner(save_dir):
 
 
 def test_every_validation_event_keeps_its_evaluated_weights_in_last_snapshot():
-    import harl.runners.on_policy_base_runner as runner_module
+    import harl.runners.validation_mixin as runner_module
 
     def ineligible_report(**kwargs):
         return _result(event=kwargs["event"], **{"episode/service/overdue_steps": 1.0})
@@ -175,7 +175,7 @@ def test_every_validation_event_keeps_its_evaluated_weights_in_last_snapshot():
 
 
 def test_last_snapshot_is_written_before_validation_can_fail():
-    import harl.runners.on_policy_base_runner as runner_module
+    import harl.runners.validation_mixin as runner_module
 
     def crashing_validator(**kwargs):
         raise RuntimeError("validator crashed")

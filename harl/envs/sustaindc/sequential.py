@@ -14,7 +14,16 @@ def sequential_battery_index(env_args):
     and the lockstep environment always decides it after the workload. With both
     switches true the workload, cooling and battery agents all learn, and the
     battery decides third, after the workload and the cooling.
+
+    A ``pipeline_lockstep`` block names its learners, a subsequence of the three
+    agents in simulator order. The battery's index is its place among them, or
+    None when it does not learn, since the pipeline environment then dispatches
+    its partner itself. A block that sits beside a ``lockstep`` block is refused.
     """
+    if 'pipeline_lockstep' in env_args:
+        from harl.envs.sustaindc.pipeline_env import validate_pipeline_block
+        learners = validate_pipeline_block(env_args).learners
+        return learners.index('agent_bat') if 'agent_bat' in learners else None
     if 'lockstep' in env_args:
         from harl.envs.sustaindc.lockstep import learns_battery
         if not learns_battery(env_args['lockstep']):

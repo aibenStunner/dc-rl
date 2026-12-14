@@ -64,14 +64,26 @@ class DiscreteQCritic:
         joint_action = self.indiv_to_joint(actions)
         return torch.gather(self.critic(share_obs), 1, joint_action)
 
+    def _sample_values(self, values):
+        """One row of joint-action Q-values per sample.
+
+        EP: ``values`` as they are. FP: the buffer stacks every agent's view of each
+        sample, agent-major, as (n_agents * batch_size, joint_action_dim); this returns
+        the mean over the views, (batch_size, joint_action_dim). Each view is trained on
+        the same joint action, as hasac's FP actor loss averages over every view.
+        """
+        if self.state_type == "FP":
+            return values.reshape(self.num_agents, -1, values.shape[-1]).mean(dim=0)
+        return values
+
     def train_values(self, share_obs, actions):
         """Train the critic.
         Args:
-            share_obs: shape is (batch_size, dim)
+            share_obs: EP: (batch_size, dim), FP: (n_agents * batch_size, dim)
             actions: shape is (n_agents, batch_size, dim)
         """
         share_obs = check(share_obs).to(**self.tpdv)
-        all_values = self.critic(share_obs)
+        all_values = self._sample_values(self.critic(share_obs))
         actions = deepcopy(actions)
 
         def update_actions(agent_id):
@@ -99,14 +111,14 @@ class DiscreteQCritic:
     ):
         """Update the critic.
         Args:
-            share_obs: (np.ndarray) shape is (batch_size, dim)
+            share_obs: (np.ndarray) EP: (batch_size, dim), FP: (n_agents * batch_size, dim)
             actions: (np.ndarray) shape is (n_agents, batch_size, dim)
-            reward: (np.ndarray) shape is (batch_size, 1)
-            done: (np.ndarray) shape is (batch_size, 1)
-            term: (np.ndarray) shape is (batch_size, 1)
-            next_share_obs: (np.ndarray) shape is (batch_size, dim)
+            reward: (np.ndarray) EP: (batch_size, 1), FP: (n_agents * batch_size, 1)
+            done: (np.ndarray) EP: (batch_size, 1), FP: (n_agents * batch_size, 1)
+            term: (np.ndarray) EP: (batch_size, 1), FP: (n_agents * batch_size, 1)
+            next_share_obs: (np.ndarray) EP: (batch_size, dim), FP: (n_agents * batch_size, dim)
             next_actions: (np.ndarray) shape is (n_agents, batch_size, dim)
-            gamma: (np.ndarray) shape is (batch_size, 1)
+            gamma: (np.ndarray) EP: (batch_size, 1), FP: (n_agents * batch_size, 1)
         """
         assert share_obs.__class__.__name__ == "ndarray"
         assert actions.__class__.__name__ == "ndarray"
@@ -124,6 +136,11 @@ class DiscreteQCritic:
         gamma = check(gamma).to(**self.tpdv)
         next_share_obs = check(next_share_obs).to(**self.tpdv)
         next_action = self.indiv_to_joint(next_actions).to(**self.tpdv_a)
+        if self.state_type == "FP":
+            # The FP buffer stacks every agent's view of each sample, agent-major; each
+            # view of a sample takes that sample's joint action.
+            action = torch.tile(action, (self.num_agents, 1))
+            next_action = torch.tile(next_action, (self.num_agents, 1))
         next_q_values = torch.gather(self.target_critic(next_share_obs), 1, next_action)
         if self.use_proper_time_limits:
             q_targets = reward + gamma * next_q_values * (1 - term)

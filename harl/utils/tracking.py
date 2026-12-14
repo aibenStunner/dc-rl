@@ -10,6 +10,10 @@ from pathlib import Path
 from typing import Any
 
 
+# Two optional keys, ``name`` and ``job_type``, are left out of the defaults on purpose:
+# absent, the W&B run is named after its run directory and its job type is the caller's,
+# as before they existed, and a normalized mapping gains no key. A caller sets them to name
+# a run and its job type itself.
 _DEFAULT_WANDB_CONFIG = {
     "enabled": False,
     "mode": "disabled",
@@ -72,6 +76,11 @@ def normalize_wandb_config(
     ):
         raise ValueError("logger.wandb.artifact_aliases must be a list of strings")
 
+    for key in ("name", "job_type"):
+        value = config.get(key)
+        if value is not None and (not isinstance(value, str) or not value):
+            raise ValueError(f"logger.wandb.{key} must be a non-empty string or null")
+
     config["enabled"] = bool(config["enabled"]) and mode != "disabled"
     if not config["enabled"]:
         config["mode"] = "disabled"
@@ -100,6 +109,8 @@ class TensorboardWandbWriter:
         self.tensorboard = tensorboard_writer
         self.run_dir = Path(run_dir)
         self.config = dict(config)
+        job_type = self.config.get("job_type") or job_type
+        self._run_name = self.config.get("name") or self.run_dir.name
         self.run = None
         self._closed = False
         self._nonfinite_metric_count = 0
@@ -108,7 +119,7 @@ class TensorboardWandbWriter:
             "requested_mode": self.config["mode"],
             "actual_mode": "disabled",
             "status": "disabled",
-            "run_name": self.run_dir.name,
+            "run_name": self._run_name,
             "job_type": job_type,
             "nonfinite_metric_count": 0,
         }
@@ -155,7 +166,7 @@ class TensorboardWandbWriter:
                 entity=self.config["entity"],
                 group=self.config["group"],
                 tags=self.config["tags"],
-                name=self.run_dir.name,
+                name=self._run_name,
                 dir=str(self.run_dir),
                 mode=self.config["mode"],
                 config=run_config,

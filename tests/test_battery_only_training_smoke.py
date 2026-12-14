@@ -85,7 +85,7 @@ def _write_launch_file(path):
 def _train(root):
     """Launch through ``train_sustaindc.main()`` into ``root``; runs only in the driver interpreter."""
     import train_sustaindc
-    from harl.runners import on_policy_base_runner
+    from harl.runners import validation_mixin
     from harl.utils.tracking import TensorboardWandbWriter
 
     root = Path(root)
@@ -113,7 +113,7 @@ def _train(root):
     with patch.object(sys, 'argv', argv), \
          patch.object(TensorboardWandbWriter, 'add_scalar', record_tag), \
          patch.object(train_sustaindc, 'run_and_close', record_then_run), \
-         patch.object(on_policy_base_runner, 'validate_fixed_months', first_case_only):
+         patch.object(validation_mixin, 'validate_fixed_months', first_case_only):
         train_sustaindc.main()
     (root / 'tags.json').write_text(json.dumps(sorted(set(tags))))
 

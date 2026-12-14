@@ -5,16 +5,17 @@
 2. [Features](#features)
 3. [Installation](#installation)
 4. [Quick Start Guide](#quick-start-guide)
-5. [Environment Details](#environment-details)
-6. [Customization](#customization)
-7. [Benchmarking Algorithms](#benchmarking-algorithms)
-8. [Evaluation Metrics](#evaluation-metrics)
-9. [Dashboard](#dashboard)
-10. [Contributing](#contributing)
-11. [Contact](#contact)
-12. [Star History](#star-history)
-13. [License](#license)
-14. [Citation](#citation)
+5. [Thesis training pipeline](#thesis-training-pipeline)
+6. [Environment Details](#environment-details)
+7. [Customization](#customization)
+8. [Benchmarking Algorithms](#benchmarking-algorithms)
+9. [Evaluation Metrics](#evaluation-metrics)
+10. [Dashboard](#dashboard)
+11. [Contributing](#contributing)
+12. [Contact](#contact)
+13. [Star History](#star-history)
+14. [License](#license)
+15. [Citation](#citation)
 
 ## Disclaimer
 
@@ -113,6 +114,197 @@ Refer to the [docs](https://hewlettpackard.github.io/dc-rl/) for broader documen
    python eval_sustaindc.py
    ```
    The results are stored in the `SAVE_EVAL`(can be configured inside `eval_harl.py` with other parameters like choice of `checkpoint`, `location`, `run` etc) folder.
+
+## Thesis training pipeline
+
+`train_pipeline.py` produces the thesis results from one command. It trains the workload, cooling and battery agents on their own, trains them two at a time in a chain, trains all three together, scores the outcome once on test months the agents never trained on, and writes a report. Every training stage keeps the checks the hand-run A8, A9 and A10 stages used: a gate before training, three seeds, a selection rule and an exact replay of every winner. A run that stops can be resumed, and nothing already written is overwritten.
+
+This section is the short guide. The full reference, with every config key, the gates, the selection rules and troubleshooting, is `sphinx/usage/pipeline.rst`. The tests are described in `tests/README.md`.
+
+**Where it stands.** All ten algorithms run through the pipeline. The four on-policy algorithms, happo, hatrpo, haa2c and mappo, are the ready group. hasac and had3qn run through the ported off-policy runner, and haddpg, hatd3, maddpg and matd3 run behind `--allow-continuous-adapter`, see [The ablation](#the-ablation). Lab evidence, 2026-12-11 to 13: the HAPPO smoke run passed end to end in 2 h 42 min, the kill and resume rehearsal passed, and the real HAPPO run started on 2026-12-12. Smoke runs also passed for hasac (6.6 h), had3qn (7.6 h) and maddpg (7.3 h, the first run through the adapter and the first that trained on the GPU). haddpg, hatd3 and matd3 had no lab smoke run. matd3 trains in the same runner class as maddpg, `OffPolicyMARunner`, but haddpg and hatd3 train in `OffPolicyHARunner`, which no lab smoke has run with the adapter or on the GPU. The Mac tests in `tests/test_continuous_adapter.py` cover all four, through their real runners.
+
+### What a run does
+
+1. `preflight` checks the machine, the data files, the W&B login and the locked records, and freezes the inputs of the run.
+2. `baselines` scores all-noop, all-rule and each reference pairing.
+3. Three prior stages train one agent each. The other two agents follow a simple rule, or do nothing, as the config says. No prior trains beside another trained prior.
+4. Three pair stages train two agents together while the third agent is a rule or noop partner. They run one after another as a chain.
+5. The `joint` stage trains all three agents together, starting from where the chain ends.
+6. The `final` stage scores the surviving arms on the test months, once.
+7. The `report` stage writes `report.md`.
+
+Each learner earns the step reward of the run it acts in, less the step reward of a twin run where every learner holds its reference action. A reward of zero therefore means no better than doing nothing.
+
+### The stage graph
+
+```text
+preflight               checks the machine, the data, the W&B login and the locked records
+baselines               scores all-noop, all-rule and each reference pairing
+prior-workload          gate, seeds 1 to 3, selection
+prior-cooling           gate, seeds 1 to 3, selection
+prior-battery           gate, seeds 1 to 3, selection
+pair-workload-battery   starts from: workload prior, battery prior       leaves: workload v1, battery v1
+pair-workload-cooling   starts from: workload v1, cooling prior          leaves: workload v2, cooling v1
+pair-cooling-battery    starts from: cooling v1, battery v1              leaves: cooling v2, battery v2
+joint                   starts from: workload v2, cooling v2, battery v2
+final                   the held-out trace first, then the previously viewed months, once each
+report                  report.md for the algorithm
+```
+
+Each pair stage starts from the latest version of both of its agents. When the stage's headline meets its criteria, both of its actors go forward, from the same seed and the same validation event. When no winner meets them, the incoming pair goes forward unchanged and the chain continues. Every agent trains in two pair stages, and the joint stage is where all three trained agents first meet. The names above follow the shipped `pair_order` in `harl/configs/pipeline/thesis.yaml`. Changing that list changes the order of the chain.
+
+### Run it
+
+```bash
+python train_pipeline.py --config harl/configs/pipeline/thesis.yaml
+```
+
+With no `--algo` the algorithm is happo. Run every command from the dc-rl folder. On the lab, `python` must be the `energydc` environment's interpreter. The pipeline refuses to start a real run on a machine with fewer CPUs than the config's rollout threads, so the real run belongs on the lab. The design spec estimates about 5 days per algorithm there, from the pace of the earlier A10 stages. That figure is an estimate, and the orchestrator prints the measured minutes per update and an ETA for each seed.
+
+Look at the plan before starting. A dry run prints the stage plan and every seed config the stages would write, and it writes nothing:
+
+```bash
+python train_pipeline.py --config harl/configs/pipeline/thesis.yaml --dry-run
+```
+
+### Run it on the lab, in tmux
+
+A real run takes days, so run it inside tmux. Start one tmux session per run and run `wandb login` once with your own account before the first online run. Naming the run is optional, and it makes the run easy to find again:
+
+```bash
+tmux new -s pipeline
+wandb login
+python train_pipeline.py --config harl/configs/pipeline/thesis.yaml --run-id <run-id>
+```
+
+Detach with `Ctrl-b d` and come back with `tmux attach -t pipeline`. A run id is one folder name that starts with a letter or digit and holds only letters, digits, dots, dashes and underscores. Without `--run-id` a new run gets an id made from the time and the config, printed in the first banner.
+
+W&B is a side channel. The pipeline never stores or prints your key, and preflight only checks that a login exists. A W&B failure never changes training or any local file. In the default online mode, preflight stops with the text ``run `wandb login` on the lab`` when no login is found. A login counts when `WANDB_API_KEY` is set, or when `~/.netrc` has an entry for the host W&B is configured for: the host of `WANDB_BASE_URL`, else the `base_url` in W&B's settings file (`$WANDB_CONFIG_DIR/settings`, by default `~/.config/wandb/settings`, then the working directory's `wandb/settings`). With no configured host, an entry for either default host counts, `api.wandb.ai` or `api.forge.coreweave.com`. `--wandb-mode offline` writes local W&B runs that you can sync later. `--wandb-mode disabled` never imports W&B, and TensorBoard and every local output stay complete.
+
+To watch a run from another tmux pane, without touching it:
+
+```bash
+python train_pipeline.py status --run-dir results/pipeline/<run-id>
+tensorboard --logdir results/pipeline/<run-id>/<algo>
+```
+
+For a smoke run, name its folder under `results/pipeline-smoke/` instead:
+
+```bash
+python train_pipeline.py status --run-dir results/pipeline-smoke/<run-id>
+```
+
+### Resume
+
+Every record is written once, made read only and listed with its SHA-256 in `<run-id>/<algo>/manifest.json`. A stage whose records verify and whose inputs match is skipped, so a rerun does only the work that is left. Nothing is overwritten, and nothing is deleted. A seed that did not exit cleanly, or that was launched with another seed config than the one pinned today, is moved aside to `seed-N.aborted-<time>` and trained again from scratch.
+
+To resume a run that stopped or was interrupted, run the same command again. The first two commands resume, and the third one does not:
+
+```bash
+# resume: the bare command picks the newest unfinished run of this config
+python train_pipeline.py --config harl/configs/pipeline/thesis.yaml
+
+# resume the run you name, or create it if it does not exist
+python train_pipeline.py --config harl/configs/pipeline/thesis.yaml --run-id <run-id>
+
+# never resume: start a fresh run, even when an unfinished one exists
+python train_pipeline.py --config harl/configs/pipeline/thesis.yaml --new-run
+```
+
+How the bare command picks a run. It looks under `results/pipeline/`, or `results/pipeline-smoke/` for `--smoke`, for a run made from the same config text and of the same kind, smoke or real, that has not finished. A run has not finished when at least one requested algorithm has no `report.md`. The newest such run is resumed. The first banner says so and prints the exact command that resumes it, with `--run-id` added. When every requested algorithm has a report the run is finished, so the same command starts a new run. A run of another config or another kind is never resumed. `--new-run` cannot be combined with `--run-id`.
+
+One command holds a run at a time, through the file `run.lock`. A second bare command picks the same unfinished run, so it is refused while the first is alive, and the refusal says to pass `--new-run` to start a separate run. After a crash or a reboot the lock file can be left behind, and the next command is refused with `stale run lock` and the exact command to run again with `--break-stale-lock` added. The reference page, `sphinx/usage/pipeline.rst`, has the exact lines in its sections "The run lock" and "Troubleshooting".
+
+A run id keeps its config, so naming a run with another config is refused. A resume stops with a named reason if any source file changed since the records were written, so do not sync code to the lab while a run is in progress.
+
+### Smoke
+
+The smoke run is the quick rehearsal of the whole chain. It runs every stage with tiny budgets into `results/pipeline-smoke/`, and it marks every record as smoke:
+
+```bash
+python train_pipeline.py --config harl/configs/pipeline/thesis.yaml --smoke
+```
+
+Smoke never scores a test set and never opens the held-out trace. Its final stage rehearses on one validation month of the training trace. In smoke, an online W&B mode becomes offline unless `--wandb-mode` says otherwise. A smoke record can never feed a real run, and a smoke run id cannot be reused by a real invocation.
+
+A smoke run trains a few hundred steps, so its policy sits near initialization and clamps. To prove the mechanics anyway it relaxes three rules, and says so in the overrides of its records and in the report. The five `require_zero_*` validation gates (queue overflow, overdue steps, thermal clamp steps, capacity-exceeded steps and terminal backlog) are off, so a candidate that clamped can still be eligible, and the smoke arms table can show Eligible yes for an arm that clamped. Criteria a to c of the pair and joint stages are relaxed, so the best eligible winner goes forward whatever it bills. And a prior that misses its bar goes forward anyway, as if `--continue-on-unready-prior` had been typed. Strict eligibility is not relaxed: every month must still report its four gate readings, present and finite. A real run keeps all five gates. The HAPPO smoke run and its kill and resume rehearsal have passed on the lab, see "Where it stands".
+
+### The ablation
+
+`--algo` selects the algorithm. It also takes a comma list, which runs those algorithms one after another under the same run id and the same lock:
+
+```bash
+python train_pipeline.py --config harl/configs/pipeline/thesis.yaml --algo happo,mappo --run-id <run-id>
+```
+
+An algorithm can also be added to an existing run by passing that run's `--run-id`, but only when no source file the run depends on has changed since that run started. The config of a run id is frozen, so every algorithm of one run id uses the same config. The baselines and the all-noop and all-rule test arms are scored once per run id, in `shared/`, and every algorithm reuses them.
+
+Every algorithm of one run id must also run on the same source files. Each record holds the SHA-256 of every source and data file the run depends on, and a change to any of them stops the next stage of that run id with a source drift stop, starting with the shared baselines record. So any source change splits the ablation across run ids, and `compare` ranks the algorithms of one run id only. It never compares run ids. The real HAPPO run that started on 2026-12-12 runs on a checkout from before the water switch changed `envs/dc_gym.py`, `envs/sourced_cooling_plant.py`, `utils/make_envs_pyenv.py` and `harl/envs/sustaindc/metrics.py`, so an algorithm on today's sources cannot join that run id and needs a run id of its own.
+
+| Algorithms | Status |
+|---|---|
+| happo, hatrpo, haa2c, mappo | Ready. A real run and a smoke run accept them. |
+| hasac, had3qn | Run through the ported off-policy runner. A real run and a smoke run accept them. Their lab smoke runs passed. |
+| haddpg, hatd3, maddpg, matd3 | Run behind `--allow-continuous-adapter`, through the three-bin adapter. A real run and a smoke run accept them with the flag. Only maddpg has a lab smoke run, and it passed. haddpg and hatd3 train in `OffPolicyHARunner`, which no lab smoke has run with the adapter, and matd3 shares maddpg's runner class but not its algorithm. The Mac tests in `tests/test_continuous_adapter.py` cover all four. |
+
+What the six off-policy algorithms do differently:
+
+- hasac and had3qn pass the same checks as the on-policy four. Their runner takes current battery timing, fixed-month validation with candidate retention, an `init_actors` warm start and the critic-only warm-up of the pair and joint stages. had3qn takes no warm-up: a warm-started had3qn validates once before its first update instead.
+- haddpg, hatd3, maddpg and matd3 act on `Box(-1, 1, (1,))`, and the adapter in `harl/utils/action_adapters.py` plays each value as one of the three discrete actions: 0 below -1/3, 2 above 1/3, and 1 otherwise, -1/3 and 1/3 included. A NaN raises an error, where the spec says "otherwise action 1". The policy learns a continuous signal that the environment quantizes, a different control problem, so the report and `compare` keep these four in a table of their own and never rank them against the discrete algorithms. Their yamls keep `cuda: True`, so they train on the GPU, and fixed-month validation plays a CPU copy of each policy, so the runner, the gate and the scorer share CPU arithmetic.
+- All six validate every 163,840 environment steps, which is 10 updates' worth, build no legacy evaluation environments (`eval.use_eval` is false), and fill the replay buffer with 10,000 random steps before training. An off-policy seed therefore consumes 1,648,400 steps in a prior stage and 1,976,080 in a pair or joint stage, 0.6% and 0.5% more than an on-policy seed. The report of an off-policy algorithm says so, with figures worked out from that run's own budget; a smoke run gets the smoke figures, and an on-policy report has no such sentence.
+
+Without `--allow-continuous-adapter` the four continuous algorithms are a usage error with exit code 2, in a dry run too:
+
+```text
+usage error: haddpg acts on continuous actions and runs only behind the three-bin adapter. Pass --allow-continuous-adapter to use it
+```
+
+### Where the results land
+
+```text
+results/pipeline/<run-id>/           a smoke run uses results/pipeline-smoke/<run-id>/
+  run.json                           the frozen config text, its SHA-256 and the trace SHA-256 values, written once
+  run.lock                           present only while a command holds the run
+  shared/                            records every algorithm of the run id reuses
+    baselines/record.json            and the month records it lists
+    final/                           all-noop and all-rule test records and their crosschecks
+  <algo>/                            one folder per algorithm, for example happo
+    manifest.json                    the SHA-256 of every record, and the frozen inputs
+    pipeline.log                     what this algorithm's run printed, with timestamps
+    configs/                         the seed configs the stages wrote
+    stages/
+      prior-workload/                gate.json, seed-1, seed-2, seed-3, selection.json
+      prior-cooling/  prior-battery/
+      pair-workload-battery/         transfer-gate.json, seed-1, seed-2, seed-3, selection.json
+      pair-workload-cooling/  pair-cooling-battery/
+      joint/                         transfer-gate.json, seed-1, seed-2, seed-3, selection.json
+      final/                         final.lock, one record per arm, set and month, verdicts-<set>.json
+    report.md                        the report for this algorithm
+    tb/                              pipeline-level TensorBoard files
+```
+
+The `results/` folder is gitignored, so run directories are never committed.
+
+### Status and compare
+
+`status` shows a run without touching it: one table of stage states, the pair chain with what each finished pair stage carried, and live progress for any stage that is still training. Name a run folder, or one algorithm's folder:
+
+```bash
+python train_pipeline.py status --run-dir results/pipeline/<run-id>
+python train_pipeline.py status --run-dir results/pipeline-smoke/<run-id>    # a smoke run
+```
+
+`compare` ranks the algorithms of one run id on the held-out trace, in one table for the discrete algorithms and a separate table for the opt-in four. It reads only verified records and names every algorithm it cannot rank:
+
+```bash
+python train_pipeline.py compare --run-id <run-id>
+```
+
+`compare` reads `results/pipeline` unless `--results-root` names another folder, so a smoke run is found only with `--results-root results/pipeline-smoke`. A smoke run has no held-out set, so that command stops with `stopped: compare: run <run-id> is a smoke run, which has no held-out set to rank on`:
+
+```bash
+python train_pipeline.py compare --run-id <run-id> --results-root results/pipeline-smoke
+```
 
 ## Environment Details
 
@@ -246,6 +438,25 @@ exported or credited. The default scenario is a roof-constrained system sized
 at 5% of the configured data-centre nameplate, with a 35° south-facing array
 and no panel-snow or shading model. See `data/PV/Montreal_Trudeau_TMYx_2011-2025_METADATA.md`
 for provenance, assumptions, and limitations.
+
+## Water-Cooled Plant Switch
+
+`cooling_plant.heat_rejection` chooses how the sourced chilled-water plant rejects its heat. It needs `cooling_plant.model: sourced`, and the legacy plant is refused:
+
+```yaml
+cooling_plant:
+  model: sourced
+  sizing_hvac: plant
+  heat_rejection: cooling_tower   # dry_cooler (default) or cooling_tower
+  cycles_of_concentration: 3.0    # cooling_tower only, at least 2.0, sets the blowdown
+```
+
+- `dry_cooler`, the default, is the air-cooled plant of `envs/sourced_cooling_plant.py`, byte-identical to the plant before the switch. It evaporates no water, so `dc_water_usage` and the water metrics read 0.
+- `cooling_tower` is the water-cooled plant of `envs/water_cooled_plant.py`: water-cooled centrifugal chillers, an open cooling tower and a tower economizer. It is sized at the EPW maximum wet bulb and works for Montreal only.
+- `dc_water_usage` is then the tower's makeup water, evaporation plus drift plus blowdown, in litres per 15-minute step. Its parts are `dc_water_evaporation_l`, `dc_water_drift_l` and `dc_water_blowdown_l`. The metric `water/wue_l_per_it_kwh` is the water use effectiveness, litres of makeup water per kWh of IT energy.
+- A pipeline report picks its cooling sentence from the run's resolved cooling plant: air-cooled for `dry_cooler`, water-cooled for `cooling_tower`, and a legacy one for the original model.
+- Every value has a row in `reports/2026-12-12-water-cooled-plant-sources.md` in the thesis repository, one level above dc-rl: 50 rows, 32 sourced, 15 CHOICE and 3 UNVERIFIED.
+- Under `sizing_hvac: plant` the switch also changes the facility's rack count, so the bills of the two plants are not like for like. `sphinx/usage/water_cooled_plant.rst` has the keys, the result fields, the known limits and a January check month.
 
 ## Customization
 **SustainDC** offers extensive customization options to tailor the environments to specific needs and configurations. Users can modify various parameters and components across the **Workload**, **Data Center**, and **Battery** environments, as well as external variables like weather carbon intensity data, and workload trace.

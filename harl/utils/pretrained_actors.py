@@ -16,7 +16,28 @@ while the fresh critic fits to the saved policies' returns. Warm-up needs a
 runner that can skip actor updates and fixed-month validation, so a warm-up
 report cannot reach the legacy evaluate-and-save path. At least one update must
 remain after warm-up.
+
+The off-policy algorithms hasac and had3qn take the observation first and hold
+no recurrent state. ``build_initial_off_policy_agent`` starts one from its saved
+network (hasac's actor, had3qn's Q-network, whose target it refreshes), sliced by
+``OffPolicyObservationSlice``. Fixed-month validation drives them through
+deterministic adapters: ``DeterministicPolicyActor``, hasac's policy mode, and
+``QNetActor``, the argmax over had3qn's online Q-network, each handed a zero
+state of shape ``OFF_POLICY_STATE_SHAPE``. ``validation_actor``,
+``build_validation_actor`` and ``validation_state_shape`` are that one rule for
+every algorithm. The off-policy runner's validation, the pipeline's transfer
+gate and its month scorer all take their actors from them, so a run's warm-up
+record and the gate's frozen figures come from the same actors.
+
+haddpg, hatd3, maddpg and matd3 (``CONTINUOUS_ADAPTER_ALGORITHMS``) train behind
+the pipeline environment's three-bin adapter on ``Box(-1, 1, (1,))``. They take
+the observation first and hold no recurrent state either, so they warm-start
+through ``build_initial_off_policy_agent``, which refreshes their target policy
+too, and validate at ``OFF_POLICY_STATE_SHAPE``. Their validation actor is
+``ThreeBinActor``: ``three_bin`` of the policy's action with no exploration
+noise, played on the environment without the adapter.
 """
+import copy
 import hashlib
 import io
 from pathlib import Path
@@ -27,6 +48,7 @@ import torch.nn as nn
 from gymnasium import spaces
 
 from harl.algorithms.actors import ALGO_REGISTRY
+from harl.utils.action_adapters import three_bin_space, three_bins
 from harl.utils.envs_tools import check
 
 ENTRY_KEYS = ('path', 'sha256', 'obs_dim')
@@ -160,3 +182,210 @@ def build_initial_actor(entry, *, index, algo, algo_args, obs_space, act_space, 
     if native < width:
         agent.actor = ObservationSlice(agent.actor, native)
     return agent
+
+
+# --- Off-policy agents and the deterministic validation actors -------------------------
+
+# The off-policy algorithms whose warm start and fixed-month validation are defined: the
+# thesis pipeline's group ``port``.
+OFF_POLICY_VALIDATED_ALGORITHMS = ("hasac", "had3qn")
+# The continuous-action algorithms, the pipeline's group ``opt_in``, whose warm start and fixed-month validation
+# are defined behind the three-bin adapter.
+CONTINUOUS_ADAPTER_ALGORITHMS = ("haddpg", "hatd3", "maddpg", "matd3")
+# ``(recurrent_n, rnn_hidden_size)``: validate_fixed_months hands every actor a zero state
+# of shape (1, recurrent_n, rnn_hidden_size). The off-policy networks hold none and pass it
+# back, so it only needs a shape; this is the one the off-policy runner validates with.
+OFF_POLICY_STATE_SHAPE = (1, 1)
+
+
+class OffPolicyObservationSlice(ObservationSlice):
+    """``ObservationSlice`` for the off-policy networks, which take the observation first.
+
+    hasac's policy is called as ``(obs, available_actions, stochastic)`` and has
+    ``get_logits(obs, available_actions)``; had3qn's Q-network is called as ``(obs)``.
+    Neither holds a recurrent state, so every other argument passes through unchanged.
+    """
+
+    def forward(self, obs, *args, **kwargs):
+        return self.policy(self._native(obs), *args, **kwargs)
+
+    def get_logits(self, obs, *args, **kwargs):
+        return self.policy.get_logits(self._native(obs), *args, **kwargs)
+
+
+def build_initial_off_policy_agent(entry, *, index, algo, algo_args, obs_space, act_space, device):
+    """Build agent ``index`` from its saved network: hasac's actor, had3qn's Q-network, or a continuous policy.
+
+    ``build_initial_actor`` checks the entry and its SHA-256 and loads the network. A
+    network narrower than the observation reads only its native values. had3qn's target
+    network, and the target policy of haddpg, hatd3, maddpg and matd3, is then refreshed
+    from the loaded network, so the first targets come from the warm start rather than
+    from the random network it was copied from at construction.
+    """
+    known = OFF_POLICY_VALIDATED_ALGORITHMS + CONTINUOUS_ADAPTER_ALGORITHMS
+    if algo not in known:
+        raise ValueError(f"train.init_actors warm start is defined for {list(known)}, not {algo}")
+    agent = build_initial_actor(entry, index=index, algo=algo, algo_args=algo_args,
+                                obs_space=obs_space, act_space=act_space, device=device)
+    native = None
+    if isinstance(agent.actor, ObservationSlice):
+        native = agent.actor.native_dim
+        agent.actor = OffPolicyObservationSlice(agent.actor.policy, native)
+    if algo == "had3qn" or algo in CONTINUOUS_ADAPTER_ALGORITHMS:
+        agent.target_actor.load_state_dict(agent.actor.state_dict())
+        if native is not None:
+            agent.target_actor = OffPolicyObservationSlice(agent.target_actor, native)
+    return agent
+
+
+class DeterministicPolicyActor:
+    """hasac's actor in deterministic mode, behind the ``act`` call fixed-month validation makes.
+
+    The action is the policy's mode, as the legacy evaluation's ``add_random=False`` gives.
+    The off-policy actors hold no recurrent state, so the state passes through unchanged.
+    """
+
+    def __init__(self, agent):
+        self.agent = agent
+
+    def act(self, obs, rnn_states, masks, available_actions=None, deterministic=True):
+        if not deterministic:
+            raise ValueError("a validation actor acts deterministically")
+        actions = self.agent.get_actions(obs, available_actions, stochastic=False)
+        return actions, torch.as_tensor(rnn_states)
+
+
+class QNetActor:
+    """had3qn's greedy policy: the argmax over one agent's Q-values, behind the validation ``act`` call.
+
+    It reads the Q-network directly. ``HAD3QN.get_actions`` draws ``np.random.random()``
+    for its epsilon test even when it acts greedily, which would move NumPy's stream. Like
+    that greedy action, it ignores ``available_actions``.
+    """
+
+    def __init__(self, qnet):
+        self.qnet = qnet
+
+    def act(self, obs, rnn_states, masks, available_actions=None, deterministic=True):
+        if not deterministic:
+            raise ValueError("a validation actor acts deterministically")
+        device = next(self.qnet.parameters()).device
+        obs = check(obs).to(dtype=torch.float32, device=device)
+        return self.qnet(obs).argmax(dim=-1, keepdim=True), torch.as_tensor(rnn_states)
+
+
+class ThreeBinActor:
+    """A continuous-action agent behind the validation ``act`` call: ``three_bin`` of its noise-free action.
+
+    haddpg, hatd3, maddpg and matd3 train through the pipeline environment's three-bin adapter, which quantizes
+    each action before acting. Validation, the transfer gate and the month scorer play the environment without the
+    adapter (``validation_env_args``), so the actor quantizes here instead: the deterministic policy's output, with
+    no exploration noise (``get_actions(obs, False)``), each value mapped by ``three_bin``, as int64. It draws no
+    random number and passes the state back unchanged.
+    """
+
+    def __init__(self, agent):
+        self.agent = agent
+
+    def act(self, obs, rnn_states, masks, available_actions=None, deterministic=True):
+        if not deterministic:
+            raise ValueError("a validation actor acts deterministically")
+        values = self.agent.get_actions(obs, False).detach().cpu()
+        bins = torch.tensor(three_bins(values.numpy()), dtype=torch.int64).reshape(values.shape)
+        return bins, torch.as_tensor(rnn_states)
+
+
+def cpu_validation_agent(agent):
+    """A CPU copy of continuous agent ``agent`` that acts as it does, for validation; ``agent`` is untouched.
+
+    Fixed-month validation plays this copy so the runner computes on the CPU, as the transfer gate and the month
+    scorer do, wherever training runs. The policy is deep-copied with every tensor it holds on the CPU, including
+    the plain ``scale`` and ``mean`` attributes that ``Module.to`` does not move. The target policy and the
+    optimizer are left out: a validation actor calls only ``get_actions(obs, False)``.
+    """
+    cpu = torch.device("cpu")
+    clone = copy.copy(agent)
+    clone.actor = copy.deepcopy(agent.actor).to(cpu)
+    for module in clone.actor.modules():
+        for name, value in list(vars(module).items()):
+            if isinstance(value, torch.Tensor):
+                setattr(module, name, value.to(cpu))
+        if isinstance(getattr(module, "tpdv", None), dict):
+            module.tpdv = dict(module.tpdv, device=cpu)
+    clone.tpdv = dict(agent.tpdv, device=cpu)
+    for name, value in list(vars(agent).items()):
+        if isinstance(value, torch.Tensor):
+            setattr(clone, name, value.to(cpu))
+    clone.target_actor = None
+    clone.actor_optimizer = None
+    return clone
+
+
+def validation_actor(agent, *, algo):
+    """The actor fixed-month validation drives for ``agent``, an ``algo`` agent: the one deterministic rule.
+
+    hasac: ``DeterministicPolicyActor(agent)``, the policy's mode. had3qn:
+    ``QNetActor(agent.actor)``, the argmax over the online Q-network. haddpg, hatd3, maddpg
+    and matd3: ``ThreeBinActor(agent)``, three_bin of the noise-free action. Any other
+    algorithm: the agent itself, whose own ``act(..., deterministic=True)`` the validator
+    calls. An agent that is not an ``algo`` agent, or that has no ``act`` and no adapter, is
+    refused, so an actor is never driven by another algorithm's rule.
+    """
+    family = ALGO_REGISTRY.get(algo)
+    if family is None or not isinstance(agent, family):
+        raise ValueError(f"fixed-month validation of {algo} needs a {algo} agent, not {type(agent).__name__}")
+    if algo == "hasac":
+        return DeterministicPolicyActor(agent)
+    if algo == "had3qn":
+        return QNetActor(agent.actor)
+    if algo in CONTINUOUS_ADAPTER_ALGORITHMS:
+        return ThreeBinActor(agent)
+    if not callable(getattr(agent, "act", None)):
+        raise ValueError(f"fixed-month validation has no deterministic actor for {algo}")
+    return agent
+
+
+def build_validation_actor(entry, *, index, algo, algo_args, obs_space, act_space, device):
+    """Agent ``index``'s deterministic validation actor, built from its saved network.
+
+    hasac, had3qn and the four continuous algorithms: ``build_initial_off_policy_agent``,
+    then ``validation_actor``, the adapters the off-policy runner validates with. A
+    continuous policy is built on the space it trained on, ``three_bin_space()``, when
+    ``act_space`` is that space or the environment's own ``Discrete(3)``, the one the gate
+    and the scorer play; any other space is refused. Every other algorithm: the agent
+    ``build_initial_actor`` builds, unchanged. Either way the file's SHA-256 is checked
+    against the entry before anything loads, and a network narrower than ``obs_space``
+    reads only its native values.
+    """
+    if algo in CONTINUOUS_ADAPTER_ALGORITHMS:
+        trained = three_bin_space()
+        if not (act_space == trained or (isinstance(act_space, spaces.Discrete) and act_space.n == 3)):
+            raise ValueError(f"{algo} validates in the three bins of Discrete(3), not on {act_space}")
+        act_space = trained
+    common = dict(index=index, algo=algo, algo_args=algo_args, obs_space=obs_space, act_space=act_space,
+                  device=device)
+    if algo in OFF_POLICY_VALIDATED_ALGORITHMS or algo in CONTINUOUS_ADAPTER_ALGORITHMS:
+        return validation_actor(build_initial_off_policy_agent(entry, **common), algo=algo)
+    return validation_actor(build_initial_actor(entry, **common), algo=algo)
+
+
+def validation_state_shape(algo, algo_args):
+    """``(recurrent_n, rnn_hidden_size)`` of the zero state the validator hands each ``algo`` actor.
+
+    On-policy: the model's ``recurrent_n`` and last hidden size, as the on-policy runners
+    validate. hasac, had3qn, haddpg, hatd3, maddpg and matd3: ``OFF_POLICY_STATE_SHAPE``,
+    as the off-policy runner validates; their models name neither.
+    """
+    if algo in OFF_POLICY_VALIDATED_ALGORITHMS or algo in CONTINUOUS_ADAPTER_ALGORITHMS:
+        return OFF_POLICY_STATE_SHAPE
+    model = algo_args['model']
+    return model['recurrent_n'], model['hidden_sizes'][-1]
+
+
+def validation_network(actor):
+    """The network a validation actor acts with: hasac's or a continuous policy, had3qn's Q-network, or the actor."""
+    if isinstance(actor, (DeterministicPolicyActor, ThreeBinActor)):
+        return actor.agent.actor
+    if isinstance(actor, QNetActor):
+        return actor.qnet
+    return actor.actor
