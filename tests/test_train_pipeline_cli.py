@@ -722,9 +722,12 @@ def test_real_run_records_the_standin_sha_once():
     with _env() as env:
         heldout = env.workload / CFG.traces.heldout
         with _watch_opens() as opened:
-            _expect_code(env, 0, '--wandb-mode', 'disabled', '--until-stage', 'preflight')
+            out = _expect_code(env, 0, '--wandb-mode', 'disabled', '--until-stage', 'preflight')
         hits = [name for name in opened if os.path.abspath(name) == os.path.abspath(heldout)]
         assert len(hits) == 1, hits
+        # Run creation read it to record its SHA-256, so preflight claims only its own part: it never opens the file.
+        assert 'the held-out trace exists, and preflight never opens it' in out, out
+        assert 'nothing has opened it' not in out, out
         run_root = _only_run(env)
         run = _run_json(run_root)
         assert run['smoke'] is False
@@ -1325,6 +1328,102 @@ def test_preflight_compares_the_config_with_the_one_run_json_froze():
         freeze(broken, hashlib.sha256(broken.encode('utf-8')).hexdigest())
         error = assert_raises(PipelineStop, preflight._frozen_config, ctx)
         assert 'cannot be read' in str(error)
+
+
+# --- The cooling exploration run's entropy_schedules scope (spec 2026-12-15-cooling-entropy-exploration) ----------
+
+_SCHEDULED = dict(entropy_schedules={'cooling': {'start': 0.1, 'end': 0.001}},
+                  prior_order=['cooling', 'workload', 'battery'])
+_SMOKE = ('--smoke', '--wandb-mode', 'disabled')
+
+
+def _refused_by_the_scope(env, *argv, config=True):
+    everything = _snapshot(env.tmp)
+    code, out = _run(env, *argv, config=config)
+    assert code == 2 and 'Traceback' not in out, out
+    assert 'usage error: entropy_schedules limits this config to preflight, baselines, prior-cooling, so ' in out, out
+    assert 'Pass --until-stage prior-cooling' in out, out
+    assert _snapshot(env.tmp) == everything, 'a refused command wrote something'
+
+
+def test_entropy_schedules_refuse_every_stage_outside_their_scope_on_every_path():
+    with _env(**_SCHEDULED) as env:
+        _refused_by_the_scope(env, *_SMOKE, '--new-run')                                 # new run, no --until-stage
+        _refused_by_the_scope(env, *_SMOKE, '--new-run', '--dry-run')                    # its dry run
+        _refused_by_the_scope(env, *_SMOKE, '--new-run', '--until-stage', 'prior-workload')
+        for stage in ('prior-workload', 'pair-cooling-battery', 'joint', 'final'):
+            _refused_by_the_scope(env, *_SMOKE, '--new-run', '--from-stage', stage)      # --from-stage
+        assert not env.results.exists()
+        _expect_code(env, 0, *_PREFLIGHT_ONLY)                                          # an unfinished run
+        run = _only_run(env)
+        _refused_by_the_scope(env, *_SMOKE)                                             # the bare resume
+        _refused_by_the_scope(env, *_SMOKE, '--run-id', run.name)                       # --run-id
+        _refused_by_the_scope(env, *_SMOKE, '--run-id', run.name, '--from-stage', 'prior-battery')
+        printed = shlex.split(_command(env, run.name, *_SMOKE))                         # the printed resume line
+        assert printed[:2] == ['python', 'train_pipeline.py'] and '--until-stage' not in printed
+        _refused_by_the_scope(env, *printed[2:], config=False)
+        _expect_code(env, 0, *_SMOKE, '--until-stage', 'prior-cooling', '--dry-run')    # the scope itself runs
+        _expect_code(env, 0, *_SMOKE, '--from-stage', 'baselines', '--until-stage', 'prior-cooling', '--dry-run')
+
+
+def test_a_scheduled_real_run_never_opens_the_heldout_trace_and_records_no_sha():
+    # The scope never reaches the final stage, the one reader of the held-out SHA-256, so a real run with
+    # entropy_schedules records it as a smoke run does: the file name, sha256 null, the file never opened.
+    with _env(**_SCHEDULED) as env:
+        heldout = env.workload / CFG.traces.heldout
+        with _watch_opens() as opened:
+            _expect_code(env, 0, '--wandb-mode', 'disabled', '--until-stage', 'preflight')
+        opened = [os.path.abspath(name) for name in opened]
+        assert os.path.abspath(heldout) not in opened, opened
+        assert os.path.abspath(REAL_HELD_OUT) not in opened
+        run_root = _only_run(env)
+        run = _run_json(run_root)
+        assert run['smoke'] is False
+        assert run['trace_sha256']['heldout'] == {'file': CFG.traces.heldout, 'sha256': None}
+        code, out = _status(run_root)
+        assert code == 0 and 'Traceback' not in out, out
+        assert 'held-out trace SHA-256 not recorded, this config never reaches the final stage' in out, out
+
+
+_EXPLORE =str(ROOT / 'harl/configs/pipeline/thesis-cooling-explore.yaml')
+_EXPLORE_ARGS = ('--config', _EXPLORE, '--algo', 'happo', '--new-run', '--continue-on-unready-prior', '--dry-run')
+
+
+def _plan_rows_that_run(out):
+    """The stages the dry run's stage plan table marks ``yes`` in its ``runs`` column (``train_pipeline._stage_rows``:
+    stage, runs, trains, budget)."""
+    lines = out.splitlines()
+    start = next(index for index, line in enumerate(lines) if line.startswith('════ stage plan'))
+    rows = []
+    for line in lines[start + 1:]:
+        if line.startswith('════'):
+            break
+        cells = line.split()
+        if len(cells) >= 2 and cells[0] != 'stage' and cells[1] == 'yes':
+            rows.append(cells[0])
+    return rows
+
+
+def test_dry_run_of_the_cooling_exploration_runs_preflight_baselines_and_prior_cooling_only():
+    with _env() as env:
+        before = _snapshot(env.tmp)
+        code, out = _run(env, *_EXPLORE_ARGS, '--until-stage', 'prior-cooling', config=False)
+        assert code == 0 and 'Traceback' not in out, out
+        assert _plan_rows_that_run(out) == ['preflight', 'baselines', 'prior-cooling']
+        assert out.count('"entropy_schedules": {') == 3              # prior-cooling seeds 1 to 3
+        assert out.count('"setpoint_step": "fixed"') == 3
+        assert '════ prior-cooling · happo · seed 3 config' in out
+        assert '════ prior-workload · happo' not in out
+        assert _snapshot(env.tmp) == before and not env.results.exists()
+
+
+def test_the_exploration_config_refuses_every_stage_after_prior_cooling():
+    with _env() as env:
+        for extra in ((), ('--until-stage', 'prior-workload'), ('--from-stage', 'joint'), ('--until-stage', 'final')):
+            everything = _snapshot(env.tmp)
+            code, out = _run(env, *_EXPLORE_ARGS, *extra, config=False)
+            assert code == 2 and 'Pass --until-stage prior-cooling' in out, (extra, out)
+            assert _snapshot(env.tmp) == everything, extra
 
 
 if __name__ == '__main__':

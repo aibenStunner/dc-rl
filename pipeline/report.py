@@ -39,6 +39,7 @@ from pathlib import Path
 import yaml
 
 from envs.sourced_cooling_plant import resolve_cooling_plant
+from pipeline import config as pipeline_config
 from pipeline import final, stages
 from pipeline.config import (
     ALGORITHM_GROUPS,
@@ -53,6 +54,7 @@ from pipeline.config import (
     stage_kind,
     stage_learners,
     stage_names,
+    workload_source_of,
 )
 from pipeline.console import format_usd
 from pipeline.preflight import read_run_json
@@ -115,6 +117,19 @@ WATER_COOLED_DISCLOSURE = (
 LEGACY_COOLING_DISCLOSURE = (
     "The facility uses SustainDC's original cooling model, not the sourced plant. Its cooling water use reads 0 "
     "because the model's water estimate is an unsourced placeholder that nothing calls.")
+
+# A job-source run adds one sentence on where its test jobs come from (job-level workload spec 9.10, decision 11).
+# An observed trace's held-out portion is shorter than a year, so it loops onto the calendar; a generator's held-out
+# portion is 365 days, mapped by second of the year, so it does not.
+JOB_LOOPING_DISCLOSURE = (
+    "Job portions loop onto the simulator's calendar. The test jobs are unseen, but the four test months replay "
+    "most of one held-out portion at different phases, under different weather, carbon and tariffs, so they are "
+    "not four independent job samples.")
+JOB_GENERATOR_DISCLOSURE = (
+    'The jobs come from the job-type generator, not an observed trace. The test jobs are new draws from the same '
+    'generator spec as the training jobs. The 365-day held-out portion maps onto the calendar by second of the '
+    'year, so each test month is scored on its own stretch of it, not on a replay at another phase.')
+_JOB_DISCLOSURES = {'job_trace': JOB_LOOPING_DISCLOSURE, 'job_generator': JOB_GENERATOR_DISCLOSURE}
 
 
 # --- Small helpers ---------------------------------------------------------------------------------
@@ -894,11 +909,28 @@ def _off_policy_steps_disclosure(ctx: PipelineContext) -> str | None:
             f'runners take {fill:,} extra random-fill steps.')
 
 
+def _workload_source(ctx: PipelineContext) -> str:
+    """``workload.source`` of the run's environment yaml, ``utilization`` when it sets none.
+
+    The source digests pin that yaml, so it is the one the run trained on. A yaml that cannot be read stops the
+    report: nothing guesses where the test jobs came from.
+    """
+    try:
+        env = pipeline_config._load_yaml(pipeline_config.ROOT / ctx.cfg.env_config)
+    except (OSError, ValueError, yaml.YAMLError) as error:
+        raise PipelineStop(_STAGE, f'the workload source of {ctx.cfg.env_config} cannot be read, so the report cannot '
+                                   f'say where the test workload came from: {error}') from None
+    return workload_source_of(env)
+
+
 def disclosures_for(ctx: PipelineContext) -> list[str]:
-    """Every disclosure of ``ctx``'s report, in order: the fixed ones, the plant sentence, the step count if any."""
+    """Every disclosure of ``ctx``'s report, in order: the fixed ones, the plant sentence, the step count if any,
+    and for a job workload source the sentence on where its test jobs come from."""
     items = list(DISCLOSURES) + [_plant_disclosure(ctx)]
     steps_item = _off_policy_steps_disclosure(ctx)
-    return items + ([steps_item] if steps_item is not None else [])
+    items += [steps_item] if steps_item is not None else []
+    job_item = _JOB_DISCLOSURES.get(_workload_source(ctx))
+    return items + ([job_item] if job_item is not None else [])
 
 
 def _disclosures_section(ctx: PipelineContext) -> list[str]:

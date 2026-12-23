@@ -30,6 +30,11 @@ from utils.utils_cf import get_energy_variables, get_init_day, obtain_paths
 from utils.managers.pricing.models.hydro_quebec import _MONTH_START_DAYS
 from envs.sourced_cooling_plant import COOLING_PLANT_DEFAULTS, resolve_cooling_plant
 from envs.electrical_losses import ELECTRICAL_DEFAULTS, resolve_electrical
+from utils.jobs.config import JOB_SOURCES, SOURCES, validate_jobs_block
+from utils.jobs.power import build_power_model, load_power_table
+from utils.managers.job_manager import JobWorkloadManager
+from envs.job_engine import INTERVAL_S
+from envs.job_ls import JobLoadEnv
 
 _REPO_ROOT = Path(__file__).resolve().parent
 
@@ -66,6 +71,8 @@ class EnvConfig(dict):
         # 'sourced' uses envs/sourced_cooling_plant.py (default off).
         # server_airflow 'legacy' keeps the dc_config server fan curve;
         # the ASHRAE options use envs/server_airflow.py (default off).
+        # setpoint_step 'escalating' keeps upstream's setpoint run scaling;
+        # 'fixed' moves the setpoint by exactly each action's delta.
         'cooling_plant': dict(COOLING_PLANT_DEFAULTS),
         # Electrical distribution losses (UPS, PDU, wiring, switchgear,
         # generator, lighting). 'none' keeps the meter at IT plus cooling;
@@ -127,6 +134,11 @@ class EnvConfig(dict):
         # only when the planned load would lift net import above that cap.
         # peak_floor_kw is a declared planning assumption (kW), never inferred.
         'workload': {
+            # The workload: 'utilization', the hourly-utilization trace (this
+            # path, unchanged), or a job source, 'job_trace' or 'job_generator',
+            # which reads atomic jobs as the top-level jobs block names
+            # (utils/jobs/config.py).
+            'source': 'utilization',
             'mode': 'legacy',
             'rule': 'agent',
             'peak_floor_kw': None,
@@ -221,6 +233,10 @@ class EnvConfig(dict):
                 f"{key} is no longer supported; use pricing.options."
                 f"{'tariff' if key == 'tariff_rate_override' else key}"
             )
+        if not isinstance(raw_config, EnvConfig):
+            # An EnvConfig already holds every default, workload_file and
+            # flexible_load included, and was checked when it was built.
+            _refuse_utilization_keys_with_a_job_source(raw_config)
         dict.__init__(self, copy.deepcopy(self.DEFAULT_CONFIG))
 
         # Override defaults with the passed config. Nested battery options
@@ -316,7 +332,36 @@ def resolve_battery_sizing(config):
     return float(power), float(energy)
 
 
+def _refuse_utilization_keys_with_a_job_source(raw_config):
+    """A job source never reads workload_file or flexible_load, so a raw config naming either is refused."""
+    workload = raw_config.get('workload')
+    source = workload.get('source') if isinstance(workload, dict) else None
+    if source in JOB_SOURCES:
+        for key in ('workload_file', 'flexible_load'):
+            if key in raw_config:
+                raise ValueError(f"{key} is not read with workload.source {source!r}; remove it")
+
+
+def _validate_workload_source(config):
+    source = config['workload']['source']
+    if not isinstance(source, str) or source not in SOURCES:
+        raise ValueError("workload.source must be one of 'utilization', 'job_trace', 'job_generator'")
+    if source not in JOB_SOURCES:
+        if 'jobs' in config:
+            raise ValueError("the jobs block is read only by a job source, and workload.source is 'utilization'")
+        return
+    if 'jobs' not in config:
+        raise ValueError(f"workload.source {source!r} requires a jobs block")
+    if config['facility_sizing']['mode'] != 'scaling':
+        raise ValueError(f"workload.source {source!r} requires facility_sizing.mode 'scaling'")
+    if config.get('timezone_shift', 0) != 0:
+        raise ValueError(f"workload.source {source!r} requires timezone_shift 0: the weather, carbon, PV and time "
+                         "managers shift by it and the job portion does not, so every job would move against them")
+    validate_jobs_block(config['jobs'])
+
+
 def _validate_workload_config(config):
+    _validate_workload_source(config)
     workload = config['workload']
     mode, rule, floor = workload['mode'], workload['rule'], workload['peak_floor_kw']
     if not isinstance(mode, str) or mode not in ('legacy', 'peak_limit'):
@@ -529,6 +574,10 @@ class SustainDC(gym.Env):
 
         # Initialize the environment config
         env_config = EnvConfig(env_config)
+        # A job source replaces the utilization trace: JobWorkloadManager stands in for Workload_Manager and JobLoadEnv
+        # for the load-shifting environment. workload_file and flexible_load are then never read.
+        self.workload_source = env_config['workload']['source']
+        self._job_mode = self.workload_source in JOB_SOURCES
 
         # Create environments and agents
         self.agents = env_config['agents']
@@ -598,15 +647,20 @@ class SustainDC(gym.Env):
         n_vars_energy, n_vars_battery = 0, 0  # For partial observability (for p.o.)
         self.n_vars_ci = 8
         n_vars_ci = self.n_vars_ci
-        self.ls_env = make_ls_env(month=self.month, test_mode=self.evaluation_mode, n_vars_ci=n_vars_ci,
-                                  n_vars_energy=n_vars_energy, n_vars_battery=n_vars_battery,
-                                  queue_max_len=1000,
-                                  flexible_workload_ratio=self.flexible_load)
+        if not self._job_mode:
+            self.ls_env = make_ls_env(month=self.month, test_mode=self.evaluation_mode, n_vars_ci=n_vars_ci,
+                                      n_vars_energy=n_vars_energy, n_vars_battery=n_vars_battery,
+                                      queue_max_len=1000,
+                                      flexible_workload_ratio=self.flexible_load)
         self.dc_env, _ = make_dc_pyeplus_env(month=self.month + 1, location=dc_loc, max_bat_cap_Mw=self.max_bat_cap_Mw, use_ls_cpu_load=True,
                                              datacenter_capacity_mw=self.datacenter_capacity_mw, dc_config_file=self.dc_config_file, add_cpu_usage=False,
                                              facility_sizing_mode=self.facility_sizing['mode'],
                                              cooling_plant=self.cooling_plant,
                                              electrical=self.electrical)
+        if self._job_mode:
+            # Built once the facility is sized: the fleet must match its IT design power.
+            self.workload_m = self._make_job_manager(env_config['jobs'])
+            self.ls_env = JobLoadEnv(self.workload_m, mode=self.workload_config['mode'])
         battery_power, battery_energy = self.battery_sizing or (None, self.dc_env.ranges['max_battery_energy_Mwh'])
         self.bat_env = make_bat_fwd_env(month=self.month, max_bat_cap_Mwh=battery_energy,
                                         rated_power_mw=battery_power,
@@ -666,7 +720,8 @@ class SustainDC(gym.Env):
         self.init_day = get_init_day(self.month)
         self.ranges_day = [max(0, self.init_day - 7), min(364, self.init_day + 7)]
         self.t_m = Time_Manager(self.init_day, timezone_shift=self.timezone_shift, days_per_episode=self.days_per_episode)
-        self.workload_m = Workload_Manager(init_day=self.init_day, workload_filename=self.workload_file, timezone_shift=self.timezone_shift)
+        if not self._job_mode:
+            self.workload_m = Workload_Manager(init_day=self.init_day, workload_filename=self.workload_file, timezone_shift=self.timezone_shift)
         self.weather_m = Weather_Manager(init_day=self.init_day, location=wea_loc, filename=self.weather_file, timezone_shift=self.timezone_shift, randomize=self.weather_config['randomize'], clock=self.weather_config['clock'])
         self.pv_m = PV_Manager(
             epw_filename=wea_loc,
@@ -1102,7 +1157,9 @@ class SustainDC(gym.Env):
             else:
                 days = self.days_per_episode
             end_step = (day + days) * 96 + hour * 4
-            source_lengths = (365 * 96, len(self.workload_m.original_data),
+            workload_length = (self.workload_m.n_intervals if self._job_mode
+                               else len(self.workload_m.original_data))
+            source_lengths = (365 * 96, workload_length,
                               len(self.weather_m.original_temp_data),
                               len(self.ci_m.original_data), len(self.pv_m.ac_kw))
             # Managers advance even on the terminal step, so the endpoint itself
@@ -1170,6 +1227,9 @@ class SustainDC(gym.Env):
         # Update the workload of the load shifting environment
         self.ls_env.update_workload(workload)
         self.ls_env.update_current_date(random_init_day, random_init_hour)
+        if self._job_mode:
+            start_s = self.workload_m.interval[0]
+            self.ls_env.set_episode_bounds(start_s, start_s + self.t_m.simulated_total_timesteps * INTERVAL_S)
         
         # Reset all the environments
         ls_s, self.ls_info = self.ls_env.reset()
@@ -1446,7 +1506,10 @@ class SustainDC(gym.Env):
             action = self.base_agents["agent_ls"].do_nothing_action()
 
         # call step method of the load shifting environment with the action and the workload for the rest of the day
-        workload_rest_day = self.workload_m.get_n_next_workloads(n=int((24 - self.current_hour) / 0.25))
+        if self._job_mode:
+            workload_rest_day = 0
+        else:
+            workload_rest_day = self.workload_m.get_n_next_workloads(n=int((24 - self.current_hour) / 0.25))
         peak_context = self._workload_peak_context(dc_action)
         if peak_context is None:
             self.ls_state, _, self.ls_terminated, self.ls_truncated, self.ls_info = self.ls_env.step(action, workload_rest_day)
@@ -1457,7 +1520,11 @@ class SustainDC(gym.Env):
                 action, workload_rest_day, peak_context=peak_context)
 
         # Data center agent
-        self.dc_env.set_shifted_wklds(self.ls_info['ls_shifted_workload'])
+        if self._job_mode:
+            it_w = self.ls_env.delivered_it_w
+            self.dc_env.set_job_it_power(it_w, self._job_u_air(it_w))
+        else:
+            self.dc_env.set_shifted_wklds(self.ls_info['ls_shifted_workload'])
         self.dc_state, _, self.dc_terminated, self.dc_truncated, self.dc_info = self.dc_env.step(dc_action)
 
     def _workload_peak_context(self, dc_action):
@@ -1466,6 +1533,8 @@ class SustainDC(gym.Env):
         The import cap is the billing running peak before this interval, held up
         to the declared floor. Deferral is blocked in the last 97 intervals of
         the episode so a deferred task can still be served before it ends.
+        In job modes power_kw takes IT watts, and deferral is blocked when no
+        candidate job could still finish by the episode end.
         """
         if self.workload_config['mode'] != 'peak_limit':
             return None
@@ -1473,13 +1542,40 @@ class SustainDC(gym.Env):
         floor_kw = self.workload_config['peak_floor_kw']
         if floor_kw is not None:
             theta_kw = max(theta_kw, float(floor_kw))
-        remaining = self.t_m.total_timesteps - self.t_m.current_timestep
+        if self._job_mode:
+            peeked = {}
+
+            def power_kw(it_w):
+                # A peek restores the plant, so within this context it depends only on the IT watts: each value
+                # (by its exact bits, so 0.0 and -0.0 stay apart) is peeked once.
+                key = float(it_w).hex()
+                if key not in peeked:
+                    peeked[key] = self.dc_env.peek_job_power_kw(dc_action, it_w, self._job_u_air(it_w))
+                return peeked[key]
+
+            defer_blocked = self.ls_env.holds_blocked()
+        else:
+            remaining = self.t_m.total_timesteps - self.t_m.current_timestep
+            power_kw = lambda utilization: self.dc_env.peek_total_power_kw(dc_action, utilization)
+            defer_blocked = remaining <= 97
         return {
-            'power_kw': lambda utilization: self.dc_env.peek_total_power_kw(dc_action, utilization),
+            'power_kw': power_kw,
             'pv_kw': self.pv_m.get_current_ac_kwh() / self.bat_env.STEP_HOURS,
             'theta_kw': theta_kw,
-            'defer_blocked': remaining <= 97,
+            'defer_blocked': defer_blocked,
         }
+
+    def _make_job_manager(self, raw_jobs):
+        """The job workload manager for the jobs block. Its power model is refused unless the fleet design IT power
+        is within 2% of the IT design power the facility sizing chose."""
+        jobs = validate_jobs_block(raw_jobs)
+        power = build_power_model(load_power_table(_REPO_ROOT / jobs.power_table), jobs.pools,
+                                  it_mw=self.dc_env.sizing_metadata['it_mw'])
+        return JobWorkloadManager(jobs, power, source=self.workload_source)
+
+    def _job_u_air(self, it_w):
+        """The rack-fan utilization for ``it_w`` IT watts: the fleet design fraction, clipped at 1."""
+        return min(1.0, it_w / self.workload_m.power.design_w)
 
     def _perform_battery_action(self, action_dict):
         """Dispatch the battery against the gross load metered for this interval."""

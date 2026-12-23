@@ -1,0 +1,30 @@
+# Helios adapter config (job-level workload plan). Copy this file, fill in every null from the downloaded trace,
+# write your rules, then run from dc-rl/:
+#   $PY -I utils/jobs/prepare.py helios --config <filled copy> --raw Earth=<path>/cluster_log.csv ... --out-dir data/Workload
+# Trace: https://github.com/S-Lab-System-Group/HeliosData (data.zip). Keep the raw files outside dc-rl/.
+schema_version: 1
+adapter: helios
+# Names the three prepared files: <dataset_id>.manifest.yaml, <dataset_id>-train.csv.gz and the held-out portion.
+dataset_id: helios
+# local: the log's naive times are the trace's own local wall times. utc: they are UTC, and utc_offset_hours moves
+# them to the trace's local time. To verify at download.
+timestamps: null
+# The trace's offset from UTC in hours, recorded in the manifest and applied when timestamps is utc.
+# To verify at download.
+utc_offset_hours: null
+# Each cluster used and its GPU count, from the trace's machine list or documentation, for example {Earth: <GPUs>}.
+# Their sum is the manifest's trace_units. To verify at download.
+clusters: null
+# Whole weeks in the test portion, the last weeks of the trace. Each portion needs at least 6.
+heldout_weeks: 6
+# Types, priority classes (0 is the highest, at most 5) and deferrability, applied once when the dataset is prepared.
+# The first matching rule wins, and the last must match everything (match: {}). match may hold clusters, vc,
+# gpu_num_min and gpu_num_max. max_delay_s null means 86,400 s for a deferrable rule and 0 otherwise. Every type needs
+# an active_w_per_unit in the power table. Example only: this one rule makes every job a non-deferrable class-0
+# gpu_job, which leaves the workload agent nothing to defer. Write your own.
+rules:
+  - match: {}
+    type: gpu_job
+    priority_class: 0
+    deferrable: false
+    max_delay_s: null

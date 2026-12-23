@@ -189,7 +189,7 @@ def _check_data_files(ctx: PipelineContext, workload_dir: Path) -> None:
 def _check_heldout_exists(ctx: PipelineContext, workload_dir: Path) -> None:
     if not os.path.exists(workload_dir / ctx.cfg.traces.heldout):      # exists only: never opened, never named
         raise heldout_trace_missing(workload_dir)
-    ctx.console.check(True, 'the held-out trace exists, and nothing has opened it')
+    ctx.console.check(True, 'the held-out trace exists, and preflight never opens it')
 
 
 def _check_login(ctx: PipelineContext, netrc_path: Path | None) -> None:

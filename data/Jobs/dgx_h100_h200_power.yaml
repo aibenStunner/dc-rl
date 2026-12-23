@@ -1,0 +1,25 @@
+# DGX H100 / H200 job power table (job-level workload plan, Task 4).
+# Every figure is a row of the job power sources report, reports/2026-12-17-job-power-sources.md in the thesis repo.
+# A unit is one GPU and carries one eighth of its server's power, host included.
+schema_version: 1
+pools:
+  gpu:
+    idle_w_per_unit:
+      value: 0.0
+      status: CHOICE
+      source: "job power sources report, row 7: no vendor idle figure; lower bound (the user's choice, 2026-12-18)"
+    peak_w_per_unit:
+      value: 1275.0
+      status: VERIFIED
+      source: "job power sources report, row 3: 10,200 W / 8 GPUs, NVIDIA DGX H100/H200 User Guide"
+types:
+  gpu_job:
+    pool: gpu
+    active_w_per_unit:
+      value: 1275.0
+      status: CHOICE
+      source: "job power sources report, row 8: every GPU job draws the server's maximum per GPU, an upper bound"
+it_overhead_w:
+  value: 0.0
+  status: CHOICE
+  source: "job power sources report, row 9: storage and network are not modelled"

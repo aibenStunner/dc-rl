@@ -26,6 +26,7 @@ class dc_gymenv(gym.Env):
                        DC_Config : dict,
                        seed : int = 123,
                        episode_length_in_time : pd.Timedelta = None,  # can be 1 week in minutes eg pd.Timedelta('7days')
+                       setpoint_step : str = 'escalating',
                        ):
         """Creates the data center environment
 
@@ -76,6 +77,8 @@ class dc_gymenv(gym.Env):
         self.HVAC_load = self.ranges['Facility Total HVAC Electricity Demand Rate(Whole Building)'][0]
         self.rackwise_cpu_pwr, self.rackwise_itfan_pwr, self.rackwise_outlet_temp = [], [], []
         self.cpu_load_frac = 0.5
+        # Job modes: (IT watts, rack-fan utilization) set by set_job_it_power; None is the utilization path.
+        self._job_it = None
         self.bat_SoC = 300*1e3  # all units are SI
         
         self.raw_curr_state = None
@@ -84,6 +87,10 @@ class dc_gymenv(gym.Env):
         self.raw_curr_stpt = self.initial_setpoint
         self.max_temp = max_temp
         self.min_temp = min_temp
+        modes = sourced_cooling_plant.SETPOINT_STEP_MODES      # the resolver's list, so the two never disagree
+        if setpoint_step not in modes:
+            raise ValueError(f"setpoint_step must be {' or '.join(map(repr, modes))}, not {setpoint_step!r}")
+        self.setpoint_step = setpoint_step
         
         self.consecutive_actions = 0
         self.last_action = None
@@ -173,8 +180,14 @@ class dc_gymenv(gym.Env):
         (crac_setpoint_delta, self.consecutive_actions, self.action_scaling_factor,
          requested_setpoint, self.raw_curr_stpt) = self._next_setpoint(action)
 
-        (self.rackwise_cpu_pwr, self.rackwise_itfan_pwr, self.rackwise_outlet_temp,
-         data_center_total_ITE_Load, hvac_loads, plant) = self._evaluate_plant(self.raw_curr_stpt, self.cpu_load_frac)
+        if self._job_it is None:
+            (self.rackwise_cpu_pwr, self.rackwise_itfan_pwr, self.rackwise_outlet_temp,
+             data_center_total_ITE_Load, hvac_loads, plant) = self._evaluate_plant(self.raw_curr_stpt, self.cpu_load_frac)
+            workload_fraction = self.cpu_load_frac
+        else:
+            (self.rackwise_cpu_pwr, self.rackwise_itfan_pwr, self.rackwise_outlet_temp,
+             data_center_total_ITE_Load, hvac_loads, plant) = self._evaluate_plant_job(self.raw_curr_stpt, *self._job_it)
+            workload_fraction = self._job_it[1]
         (self.CRAC_Fan_load, self.CT_Cooling_load, self.CRAC_Cooling_load,
          self.Compressor_load, self.CW_pump_load, self.CT_pump_load) = hvac_loads
         self.HVAC_load = (self.CRAC_Fan_load + self.CT_Cooling_load + self.Compressor_load
@@ -220,7 +233,7 @@ class dc_gymenv(gym.Env):
             'dc_constraint_violation': float(
                 requested_setpoint < self.min_temp or requested_setpoint > self.max_temp
             ),
-            'dc_cpu_workload_fraction': self.cpu_load_frac,
+            'dc_cpu_workload_fraction': workload_fraction,
             'dc_int_temperature': np.mean(self.rackwise_outlet_temp),
             'dc_max_rack_inlet_c': max(self.dc.rackwise_inlet_temp),
             'dc_exterior_ambient_temp': self.ambient_temp,
@@ -284,7 +297,8 @@ class dc_gymenv(gym.Env):
         """Setpoint bookkeeping the action would produce, without changing any state.
 
         Returns (setpoint delta, consecutive-action count, scaling factor,
-        requested setpoint, clamped setpoint).
+        requested setpoint, clamped setpoint). Under setpoint_step 'fixed' the
+        scaling factor stays 1, so every action moves the setpoint by its own delta.
         """
         crac_setpoint_delta = self.action_mapping[action]
 
@@ -299,6 +313,8 @@ class dc_gymenv(gym.Env):
         # Adjust the scaling factor based on consecutive actions
         if consecutive_actions > 3:
             action_scaling_factor += 1  # Increase the scale factor after every 3 consecutive actions
+        if self.setpoint_step == 'fixed':
+            action_scaling_factor = 1
 
         requested_setpoint = self.raw_curr_stpt + crac_setpoint_delta * action_scaling_factor
         setpoint = max(min(requested_setpoint, self.max_temp), self.min_temp)
@@ -320,9 +336,77 @@ class dc_gymenv(gym.Env):
 
         data_center_total_ITE_Load = sum(rackwise_cpu_pwr) + sum(rackwise_itfan_pwr)
 
+        return self._plant_loads(setpoint, rackwise_cpu_pwr, rackwise_itfan_pwr, rackwise_outlet_temp,
+                                 data_center_total_ITE_Load)
+
+    def _evaluate_plant_job(self, setpoint, it_load_w, u_air):
+        """IT and HVAC power for a job-mode interval: ``it_load_w`` watts of IT, rack fans at ``u_air``.
+
+        The rack model runs at utilization ``u_air`` only for its fan flows and inlet temperatures; its server power
+        is discarded. Every rack carries an equal share of ``it_load_w`` as CPU power, with no separate IT-fan
+        power, and its outlet is its inlet plus that share over its air flow. Returns the same six values as
+        ``_evaluate_plant``, with the total IT load exactly ``it_load_w``, and writes the same state.
+
+        The rack model's result depends only on a rack's parameters, its inlet and the utilization, so it runs once
+        for each group of identical racks at each inlet, and the other racks of the group take a copy of that fan
+        flow. Every value is bit for bit what running the model on every rack gives.
+        """
+        n = self.DC_Config.NUM_RACKS
+        load_pct = u_air * 100
+        rack_w = it_load_w / n
+        evaluated = {}
+        rackwise_inlet_temp, rackwise_outlet_temp, rack_airflows = [], [], []
+        for rack, approach, group in zip(self.dc.racks_list, self.dc.rack_supply_approach_temp_list,
+                                         self._job_rack_groups()):
+            inlet = rack.clamp_supply_approach_temp(approach) + setpoint
+            key = (group, inlet)
+            if key in evaluated:
+                fan_v, airflow_m3_s, outlet = evaluated[key]
+                rack.v_fan_rack = fan_v.copy()
+            else:
+                rack.compute_instantaneous_pwr_vecd(inlet, load_pct)
+                airflow_m3_s = rack.get_total_rack_fan_v()
+                if airflow_m3_s <= 0:
+                    raise ValueError('rack airflow must be positive')
+                outlet = inlet + rack_w / (self.DC_Config.RHO_AIR * self.DC_Config.C_AIR * airflow_m3_s)
+                evaluated[key] = (rack.v_fan_rack, airflow_m3_s, outlet)
+            rackwise_inlet_temp.append(inlet)
+            rackwise_outlet_temp.append(outlet)
+            rack_airflows.append(airflow_m3_s)
+        self.dc.rackwise_inlet_temp = rackwise_inlet_temp
+        return self._plant_loads(setpoint, [rack_w] * n, [0.0] * n, rackwise_outlet_temp, it_load_w,
+                                 rack_airflows=rack_airflows)
+
+    def _job_rack_groups(self):
+        """Each rack's group: racks in one group hold identical parameters (every attribute but the fan flow and the
+        server objects, whose values the parameter arrays carry, with the rack configuration compared by identity).
+        Built once for the rack list; rack parameters never change after the racks are built."""
+        racks = self.dc.racks_list
+        cached = getattr(self, '_rack_groups_cache', None)
+        if cached is None or cached[0] is not racks or len(cached[1]) != len(racks):
+            def param(name, value):
+                if isinstance(value, np.ndarray):
+                    return (value.dtype.str, value.shape, value.tobytes())
+                return id(value) if name == 'rack_config' else value
+
+            index = {}
+            groups = [index.setdefault(tuple(sorted((name, param(name, value)) for name, value in vars(rack).items()
+                                                    if name not in ('v_fan_rack', 'CPU_list'))), len(index))
+                      for rack in racks]
+            self._rack_groups_cache = (racks, groups)
+        return self._rack_groups_cache[1]
+
+    def _plant_loads(self, setpoint, rackwise_cpu_pwr, rackwise_itfan_pwr, rackwise_outlet_temp,
+                     data_center_total_ITE_Load, rack_airflows=None):
+        """The HVAC loads and plant result for rack powers and outlets already computed at ``setpoint``, with the
+        rack fan flows the data-center model holds. Returns the six values of ``_evaluate_plant``.
+        ``rack_airflows``, when given, is each rack's total fan flow in rack order, exactly what
+        ``get_total_rack_fan_v`` returns for it."""
         design = getattr(self.DC_Config, 'cooling_plant_design', None)
         if design is not None:
-            airflow = float(sum(rack.get_total_rack_fan_v() for rack in self.dc.racks_list))
+            if rack_airflows is None:
+                rack_airflows = (rack.get_total_rack_fan_v() for rack in self.dc.racks_list)
+            airflow = float(sum(rack_airflows))
             if isinstance(design, water_cooled_plant.WaterCooledPlantDesign):
                 if self.wet_bulb is None:
                     raise RuntimeError('the cooling-tower plant needs the outdoor wet-bulb '
@@ -360,6 +444,45 @@ class dc_gymenv(gym.Env):
         fan_flows = [rack.v_fan_rack for rack in self.dc.racks_list]
         try:
             _, _, _, ite_load_w, hvac_loads, _ = self._evaluate_plant(setpoint, cpu_load_frac)
+        finally:
+            self.dc.rackwise_inlet_temp = inlet_temp
+            for rack, flow in zip(self.dc.racks_list, fan_flows):
+                rack.v_fan_rack = flow
+        crac_fan, ct_cooling, _, compressor, cw_pump, ct_pump = hvac_loads
+        hvac_load_w = crac_fan + ct_cooling + compressor + cw_pump + ct_pump
+        loss = self._electrical_loss(ite_load_w)
+        if loss is not None:
+            return (ite_load_w + hvac_load_w + loss.total_w) / 1e3
+        return (ite_load_w + hvac_load_w) / 1e3
+
+    @staticmethod
+    def _checked_job_it(it_load_w, u_air):
+        """``(it_load_w, u_air)`` as floats, refused unless the watts are finite and at least 0 and ``u_air`` is in
+        [0, 1]."""
+        it_load_w, u_air = float(it_load_w), float(u_air)
+        if not (np.isfinite(it_load_w) and it_load_w >= 0.0):
+            raise ValueError(f'job IT power must be finite watts, at least 0, not {it_load_w!r}')
+        if not 0.0 <= u_air <= 1.0:
+            raise ValueError(f'u_air must be in [0, 1], not {u_air!r}')
+        return it_load_w, u_air
+
+    def set_job_it_power(self, it_load_w, u_air):
+        """Job modes: the next step meters ``it_load_w`` watts of IT with rack fans at ``u_air``, until
+        ``set_shifted_wklds`` returns to the utilization path. A refused call changes nothing."""
+        self._job_it = self._checked_job_it(it_load_w, u_air)
+
+    def peek_job_power_kw(self, action, it_load_w, u_air):
+        """Facility power in kW that step(action) would report after ``set_job_it_power(it_load_w, u_air)``.
+
+        A dry run like ``peek_total_power_kw``: no setpoint, counter, observation, reporting or job state changes,
+        and the data-center model's inlet temperatures and fan flows are restored even if the calculation raises.
+        """
+        it_load_w, u_air = self._checked_job_it(it_load_w, u_air)
+        setpoint = self._next_setpoint(action)[-1]
+        inlet_temp = self.dc.rackwise_inlet_temp
+        fan_flows = [rack.v_fan_rack for rack in self.dc.racks_list]
+        try:
+            _, _, _, ite_load_w, hvac_loads, _ = self._evaluate_plant_job(setpoint, it_load_w, u_air)
         finally:
             self.dc.rackwise_inlet_temp = inlet_temp
             for rack, flow in zip(self.dc.racks_list, fan_flows):
@@ -431,6 +554,7 @@ class dc_gymenv(gym.Env):
             print('CPU load out of bounds')
         assert 0.0 <= cpu_load <= 1.0, 'CPU load out of bounds'
         self.cpu_load_frac = cpu_load
+        self._job_it = None
     
     def set_ambient_temp(self, ambient_temp, wet_bulb):
         """

@@ -335,7 +335,9 @@ def make_dc_pyeplus_env(month : int = 1,
             utilization, maximum setpoint, and location design ambient. This is
             a modeled design rating, not a power cap or site calibration.
         cooling_plant (mapping, optional): cooling plant settings, see
-            envs.sourced_cooling_plant. None or model 'legacy' keeps the
+            envs.sourced_cooling_plant. Its setpoint_step ('escalating', the
+            default, or 'fixed') sets how a cooling action moves the CRAC
+            setpoint, under either model. None or model 'legacy' keeps the
             original HVAC model; model 'sourced' sizes the sourced chilled-water
             plant at full utilization over the setpoint range and the location
             design ambient. With server_airflow 'legacy' and sizing_hvac
@@ -591,7 +593,8 @@ def make_dc_pyeplus_env(month : int = 1,
                     max_temp=max_temp,
                     action_definition=action_definition,
                     DC_Config=dc_config,
-                    episode_length_in_time=episode_length_in_time
+                    episode_length_in_time=episode_length_in_time,
+                    setpoint_step=plant_cfg['setpoint_step'],
                     )
     
     dc_env.sizing_metadata = sizing_metadata

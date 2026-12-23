@@ -105,6 +105,7 @@ from pipeline.config import (
     pipeline_env_args,
     stage_kind,
     stage_learners,
+    trained_portion,
 )
 from pipeline.lineage import ActorRef, verify_actor_files
 from pipeline.records import read_record, write_record
@@ -870,8 +871,8 @@ def _seed_configs_check(cfg, env_args, configs, init_actors):
             problems.append(f'it carries seed {config["algo_args"]["seed"].get("seed")!r}')
         if _normalized(config['env_args']) != canonical:
             problems.append('its env args differ from the gate environment')
-        if config['env_args'].get('workload_file') != cfg.traces.train:
-            problems.append(f'it trains on {config["env_args"].get("workload_file")!r}, not the training trace')
+        if trained_portion(config['env_args']) != cfg.traces.train:
+            problems.append(f'it trains on {trained_portion(config["env_args"])!r}, not the training trace')
         starting = config['algo_args']['train'].get('init_actors')
         if init_actors is None and starting is not None:
             problems.append('a prior starts from random weights, but it sets init_actors')
@@ -974,7 +975,7 @@ def _base_record(kind, cfg, stage, learners, env_args, validation, selection, co
         'learners': list(learners),
         'partners': dict(validate_pipeline_block(env_args).partners),
         'scenario_seed': SCENARIO_SEED,
-        'workload_file': env_args['workload_file'],
+        'workload_file': trained_portion(env_args),
         'max_steps': max_steps,
         'months_run': {'validation': dict(validation), 'selection': dict(selection)},
         'seed_config_sha256': {str(seed): item['sha256'] for seed, item in sorted(configs.items())},

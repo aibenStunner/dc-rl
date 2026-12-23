@@ -139,13 +139,13 @@ def _rejects(raw_config, fragment):
 
 def test_workload_block_defaults_to_the_legacy_path():
     assert EnvConfig({})['workload'] == {
-        'mode': 'legacy', 'rule': 'agent', 'peak_floor_kw': None,
+        'source': 'utilization', 'mode': 'legacy', 'rule': 'agent', 'peak_floor_kw': None,
         'observe_peak_context': False, 'peak_context_with_learned_cooling': False}
 
 
 def test_workload_block_merges_onto_its_defaults_without_touching_them():
     block = EnvConfig({'workload': {'mode': 'peak_limit'}})['workload']
-    assert block == {'mode': 'peak_limit', 'rule': 'agent', 'peak_floor_kw': None,
+    assert block == {'source': 'utilization', 'mode': 'peak_limit', 'rule': 'agent', 'peak_floor_kw': None,
                      'observe_peak_context': False,
                      'peak_context_with_learned_cooling': False}
     assert EnvConfig({})['workload']['mode'] == 'legacy'

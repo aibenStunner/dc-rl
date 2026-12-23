@@ -93,6 +93,8 @@ from pipeline.config import (
     PRIORS,
     ROOT,
     PipelineConfig,
+    check_entropy_schedule_scope,
+    entropy_schedule_record,
     expected_last_event,
     pair_stage_name,
     action_adapter_of,
@@ -250,6 +252,12 @@ def run_stages(ctx: PipelineContext, stages: Sequence[Stage], *, from_stage: str
     last = names.index(until_stage) if until_stage is not None else len(names) - 1
     if first > last:
         raise PipelineStop('run', f'--from-stage {from_stage} comes after --until-stage {until_stage}')
+    cfg = getattr(ctx, 'cfg', None)          # train_pipeline._validate_bounds passes a context without one
+    if getattr(cfg, 'entropy_schedules', None):
+        try:
+            check_entropy_schedule_scope(cfg, names[first:last + 1])
+        except ValueError as error:
+            raise PipelineStop('run', str(error)) from None
     for stage in stages[first:last + 1]:
         if stage.done(ctx):
             ctx.console.info(f'{stage.name}: done, skipped')
@@ -285,8 +293,14 @@ def _config_sha256(cfg: PipelineConfig) -> str:
     def plain(item):
         if isinstance(item, Mapping):
             return dict(item)
+        if dataclasses.is_dataclass(item) and not isinstance(item, type):
+            return dataclasses.asdict(item)
         raise TypeError(f'{type(item).__name__} is not JSON')
-    text = json.dumps(dataclasses.asdict(cfg), sort_keys=True, default=plain)
+    fields = dataclasses.asdict(cfg)
+    if not fields.get('entropy_schedules'):
+        # Absent from a config without the optional key, so its digest is the one it had before the key existed.
+        fields.pop('entropy_schedules', None)
+    text = json.dumps(fields, sort_keys=True, default=plain)
     return hashlib.sha256(text.encode('utf-8')).hexdigest()
 
 
@@ -401,9 +415,13 @@ def _carry_overrides(ctx: PipelineContext, record: Mapping) -> None:
 
 def _payload(ctx: PipelineContext, kind: str, stage: str, inputs: Mapping | None = None) -> dict:
     """A selection record's common fields. ``inputs`` are the ones the stage captured when it started."""
-    return {'kind': kind, 'stage': stage, 'algo': ctx.algo, 'overrides': list(ctx.overrides),
-            'inputs': dict(inputs) if inputs is not None else _normalized(_inputs(ctx)),
-            'actor_class': _actor_class(ctx)}
+    payload = {'kind': kind, 'stage': stage, 'algo': ctx.algo, 'overrides': list(ctx.overrides),
+               'inputs': dict(inputs) if inputs is not None else _normalized(_inputs(ctx)),
+               'actor_class': _actor_class(ctx)}
+    record = entropy_schedule_record(ctx.cfg, algo=ctx.algo, stage=stage)
+    if record is not None:
+        payload['entropy_schedules'] = record
+    return payload
 
 
 # --- Months, algorithm and figures ----------------------------------------------------------
@@ -686,6 +704,9 @@ def _reference_lines(baselines: Mapping, validation: Mapping, wanted: Mapping[st
 
 def _build_configs(ctx: PipelineContext, stage: str, *, init_actors, reference_lines) -> dict[int, _SeedConfig]:
     cfg, learners = ctx.cfg, stage_learners(ctx.cfg, stage)
+    record = entropy_schedule_record(cfg, algo=ctx.algo, stage=stage)
+    if record is not None and record['note'] is not None:
+        ctx.console.info(record['note'])
     configs = {}
     for seed in cfg.seeds:
         log_dir = _stage_dir(ctx, stage) / f'seed-{seed}' / 'harl'

@@ -20,6 +20,7 @@ In this section we will see how to modify the configuration files, external data
    mainconf
    dcconf
    customworkload
+   jobworkload
    customci
    customweather
    custompricing

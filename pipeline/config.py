@@ -19,6 +19,9 @@ is:
 * ``algo.gamma`` for every algorithm, ``model.lr`` and ``model.critic_lr``, and
   ``algo.entropy_coef`` for happo, haa2c and mappo only. hatrpo has no such key, and hasac
   keeps its fixed ``alpha``.
+* ``algo.entropy_schedules``, ``{agent: {start, end}}``, only when the config sets the optional
+  ``entropy_schedules`` key, and only in a listed prior of happo, haa2c or mappo. Such a config
+  runs preflight, baselines and its listed priors and refuses every other stage.
 * In a pair stage and the joint stage, ``model.lr`` becomes ``pair_lr`` or ``joint_lr`` for
   each algorithm whose ``lr`` drives its policy. hatrpo's does not, so it keeps ``lr``.
 * The budget of the stage kind: ``train.num_env_steps``, ``n_rollout_threads`` and
@@ -56,8 +59,9 @@ import itertools
 import json
 import numbers
 import posixpath
+import re
 from collections.abc import Iterator, Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path, PurePosixPath
 
 import yaml
@@ -69,6 +73,8 @@ from harl.utils.action_adapters import THREE_BIN
 from harl.utils.pretrained_actors import actor_warmup_updates, initial_actor_entries
 from harl.utils.tracking import normalize_wandb_config
 from pipeline.records import sha256_file
+from utils.jobs.config import JOB_SOURCES
+from utils.jobs.schema import manifest_strings, read_manifest
 from utils.utils_cf import obtain_paths
 from sustaindc_env import EnvConfig
 
@@ -293,6 +299,25 @@ class Hyperparameters:
 
 
 @dataclass(frozen=True)
+class EntropySchedule:
+    """One prior's linear entropy schedule: its learner's coefficient falls from ``start`` to ``end`` over the stage.
+
+    The runner applies it beside ``lr_decay``, once per update; ``seed_config`` writes it as
+    ``algo.entropy_schedules`` for happo, haa2c and mappo only.
+    """
+    start: float
+    end: float
+
+    def __post_init__(self):
+        start = _number('start', self.start, minimum=0.0, exclusive=False)
+        end = _number('end', self.end, minimum=0.0, exclusive=False)
+        if end > start:
+            raise ValueError(f'end {end} must be at most start {start}: the schedule falls over the stage')
+        object.__setattr__(self, 'start', start)
+        object.__setattr__(self, 'end', end)
+
+
+@dataclass(frozen=True)
 class StageBudget:
     """One stage kind's budget. ``warmup_updates`` is 0 for a prior."""
     updates: int
@@ -473,6 +498,8 @@ class PipelineConfig:
     smoke: Smoke
     workers: int
     locked_records: FrozenMap
+    # Prior name to its EntropySchedule. Empty, the default, for every shipped config: the key is optional.
+    entropy_schedules: FrozenMap = field(default_factory=lambda: FrozenMap({}))
 
     def __post_init__(self):
         if not _is_int(self.schema_version) or self.schema_version != SCHEMA_VERSION:
@@ -491,6 +518,22 @@ class PipelineConfig:
         if not isinstance(prior_order, tuple) or sorted(prior_order, key=str) != sorted(PRIORS):
             raise ValueError(f'prior_order must name {list(PRIORS)} once each, not {self.prior_order!r}')
         object.__setattr__(self, 'prior_order', prior_order)
+
+        schedules = self.entropy_schedules
+        if not isinstance(schedules, Mapping):
+            raise ValueError(f'entropy_schedules must be a mapping of prior name to {{start, end}}, not {schedules!r}')
+        for prior, schedule in schedules.items():
+            if prior not in PRIORS:
+                raise ValueError(f'entropy_schedules.{prior} is not one of {list(PRIORS)}')
+            if not isinstance(schedule, EntropySchedule):
+                raise ValueError(f'entropy_schedules.{prior} must be an EntropySchedule, not {schedule!r}')
+        # The scope stays a prefix of stage_names, so --until-stage prior-<last listed> selects it exactly, and the
+        # first prior, whose seed config the scoring stages read (stages._scoring_seed_config), stays inside it.
+        if set(prior_order[:len(schedules)]) != set(schedules):
+            raise ValueError(f'entropy_schedules lists {list(schedules)}, so prior_order must start with them: '
+                             'a scheduled run trains those priors and nothing else')
+        object.__setattr__(self, 'entropy_schedules',
+                           FrozenMap({prior: schedules[prior] for prior in prior_order if prior in schedules}))
 
         raw_pairs = self.pair_order
         if isinstance(raw_pairs, (str, bytes)) or not isinstance(raw_pairs, Sequence):
@@ -523,6 +566,8 @@ class PipelineConfig:
 _TOP_KEYS = ('schema_version', 'results_root', 'env_config', 'seeds', 'scenario_seed', 'prior_order',
              'pair_order', 'partners', 'rules', 'shared_hyperparameters', 'budget', 'criteria', 'months',
              'traces', 'wandb', 'smoke', 'workers', 'locked_records')
+# Keys a config may leave out. Without them it is today's config, with the same digest.
+_OPTIONAL_TOP_KEYS = ('entropy_schedules',)
 _BUDGET_KEYS = ('updates', 'n_rollout_threads', 'episode_length', 'eval_every_updates', 'retain_top_k')
 
 
@@ -550,6 +595,23 @@ def _build(label, cls, raw):
         raise ValueError(text if text.startswith(label) else f'{label}: {text}') from None
 
 
+def _entropy_schedules(raw: Mapping) -> FrozenMap:
+    """The optional ``entropy_schedules`` key: absent is none; present, a non-empty mapping of prior to {start, end}."""
+    if 'entropy_schedules' not in raw:
+        return FrozenMap({})
+    value = raw['entropy_schedules']
+    if not isinstance(value, Mapping):
+        raise ValueError('entropy_schedules must be a mapping of prior name to {start, end}')
+    if not value:
+        raise ValueError('entropy_schedules must name at least one prior; leave the key out for none')
+    schedules = {}
+    for prior, schedule in value.items():
+        if prior not in PRIORS:
+            raise ValueError(f'entropy_schedules.{prior} is not one of {list(PRIORS)}')
+        schedules[prior] = _build(f'entropy_schedules.{prior}', EntropySchedule, schedule)
+    return FrozenMap(schedules)
+
+
 def parse_pipeline_config(raw: Mapping) -> PipelineConfig:
     """The ``PipelineConfig`` for a parsed pipeline yaml, or ``ValueError`` naming the first problem."""
     if not isinstance(raw, Mapping):
@@ -557,7 +619,7 @@ def parse_pipeline_config(raw: Mapping) -> PipelineConfig:
     version = raw.get('schema_version')
     if not _is_int(version) or version != SCHEMA_VERSION:
         raise ValueError(f'schema_version must be {SCHEMA_VERSION}, not {version!r}')
-    _exact_keys('', raw, _TOP_KEYS)
+    _exact_keys('', {key: value for key, value in raw.items() if key not in _OPTIONAL_TOP_KEYS}, _TOP_KEYS)
 
     budget = _exact_keys('budget', raw['budget'], ('prior', 'pair', 'joint'))
     smoke = raw['smoke']
@@ -582,6 +644,7 @@ def parse_pipeline_config(raw: Mapping) -> PipelineConfig:
         smoke=_build('smoke', Smoke, smoke),
         workers=raw['workers'],
         locked_records=raw['locked_records'],
+        entropy_schedules=_entropy_schedules(raw),
     )
 
 
@@ -725,13 +788,29 @@ def _load_yaml(path: Path) -> dict:
     return loaded
 
 
+def workload_source_of(args: Mapping) -> str:
+    """``workload.source`` of an environment yaml or of its env args, ``utilization`` when it is absent."""
+    workload = args.get('workload')
+    return workload.get('source', 'utilization') if isinstance(workload, Mapping) else 'utilization'
+
+
+def trained_portion(env_args: Mapping) -> str | None:
+    """The trace or job portion ``env_args`` reads: ``jobs.portion_file`` for a job source, else ``workload_file``."""
+    if workload_source_of(env_args) in JOB_SOURCES:
+        jobs = env_args.get('jobs')
+        return jobs.get('portion_file') if isinstance(jobs, Mapping) else None
+    return env_args.get('workload_file')
+
+
 def pipeline_env_args(cfg: PipelineConfig, *, learners: Sequence[str],
                       partners: Mapping[str, str] | None = None, workload_file: str, smoke: bool,
                       action_adapter: str | None = None) -> dict:
     """The environment arguments for one learner set, as a fresh dict.
 
     It is the pipeline environment yaml with this stage's ``pipeline_lockstep`` block,
-    the declared rule parameters from ``cfg.rules`` and the named workload trace.
+    the declared rule parameters from ``cfg.rules`` and the named workload trace. The trace goes in
+    ``workload_file``, or, when the yaml's ``workload.source`` is a job source, in ``jobs.portion_file``:
+    ``workload_file`` names the portion file then, and the yaml must have a ``jobs`` block.
     ``partners`` maps each agent that is not a learner to ``rule`` or ``noop``; absent,
     each takes the config's setting for its prior. ``smoke`` never changes the
     environment, so a smoke stage trains on the same simulator as a real one.
@@ -747,7 +826,13 @@ def pipeline_env_args(cfg: PipelineConfig, *, learners: Sequence[str],
         partners = {agent: cfg.partners[prior] for prior, agent in AGENT_OF_PRIOR.items()
                     if agent not in learners}
     args = _load_yaml(ROOT / cfg.env_config)
-    args['workload_file'] = workload_file
+    if workload_source_of(args) in JOB_SOURCES:
+        jobs = args.get('jobs')
+        if not isinstance(jobs, dict):
+            raise ValueError(f'{cfg.env_config} sets a job workload source but has no jobs block')
+        jobs['portion_file'] = workload_file
+    else:
+        args['workload_file'] = workload_file
     args['workload']['peak_floor_kw'] = cfg.rules.workload_floor_kw
     args['pipeline_lockstep'] = {
         'learners': learners,
@@ -822,8 +907,10 @@ def seed_config(cfg: PipelineConfig, *, algo: str, stage: str, seed: int, learne
     ``pipeline_lockstep.action_adapter: three_bin``. A ``smoke`` config of an off-policy algorithm
     (``OFF_POLICY_GROUPS``) also sets ``train.train_interval`` and ``train.warmup_steps`` from the smoke
     budget (``smoke_off_policy_schedule``); no other config does. Every off-policy config, real or smoke,
-    sets ``eval.use_eval`` false; no on-policy config does.
+    sets ``eval.use_eval`` false; no on-policy config does. A config with ``entropy_schedules`` refuses a stage
+    outside ``entropy_schedule_scope`` before any other check.
     """
+    schedule = entropy_schedule_block(cfg, algo=algo, stage=stage)
     group = ALGORITHM_GROUPS.get(algo)
     if group is None:
         raise ValueError(f'unknown algorithm {algo!r}, choose from {sorted(ALGORITHM_GROUPS)}')
@@ -851,6 +938,8 @@ def seed_config(cfg: PipelineConfig, *, algo: str, stage: str, seed: int, learne
         if 'entropy_coef' not in section:
             raise ValueError(f'{algo}.yaml has no algo.entropy_coef to set')
         section['entropy_coef'] = hyper.entropy_coef
+    if schedule:
+        section['entropy_schedules'] = schedule
     model['lr'] = hyper.lr
     if kind != 'prior' and algo in POLICY_LR_ALGORITHMS:
         model['lr'] = hyper.pair_lr if kind == 'pair' else hyper.joint_lr
@@ -911,6 +1000,59 @@ def seed_config(cfg: PipelineConfig, *, algo: str, stage: str, seed: int, learne
         raise ValueError(f'the {stage} seed config is not plain JSON: {exc}') from None
 
 
+# --- Entropy schedules ------------------------------------------------------------
+
+def entropy_schedule_scope(cfg: PipelineConfig) -> tuple[str, ...]:
+    """The stages a config with ``entropy_schedules`` may run: preflight, baselines and the listed priors.
+
+    ``()`` for a config without the key, which may run every stage.
+    """
+    if not cfg.entropy_schedules:
+        return ()
+    return ('preflight', 'baselines',
+            *(f'prior-{prior}' for prior in cfg.prior_order if prior in cfg.entropy_schedules))
+
+
+def check_entropy_schedule_scope(cfg: PipelineConfig, stages: Sequence[str]) -> None:
+    """``ValueError`` when ``cfg`` has ``entropy_schedules`` and a stage in ``stages`` lies outside its scope."""
+    scope = entropy_schedule_scope(cfg)
+    if not scope:
+        return
+    refused = [stage for stage in stages if stage not in scope]
+    if refused:
+        raise ValueError(f'entropy_schedules limits this config to {", ".join(scope)}, so {", ".join(refused)} '
+                         f'cannot run. Pass --until-stage {scope[-1]}')
+
+
+def entropy_schedule_block(cfg: PipelineConfig, *, algo: str, stage: str) -> dict[str, dict[str, float]]:
+    """``algo.entropy_schedules`` for one seed config: ``{agent: {start, end}}``, or ``{}`` when none applies.
+
+    Refuses a stage outside the scope for every algorithm. Inside it, only a listed prior of happo, haa2c or mappo
+    gets a schedule; the other algorithms have no entropy coefficient to schedule.
+    """
+    if not cfg.entropy_schedules:
+        return {}
+    check_entropy_schedule_scope(cfg, (stage,))
+    if algo not in ENTROPY_ALGORITHMS or not stage.startswith('prior-'):
+        return {}
+    prior = stage[len('prior-'):]
+    schedule = cfg.entropy_schedules[prior]
+    return {AGENT_OF_PRIOR[prior]: {'start': schedule.start, 'end': schedule.end}}
+
+
+def entropy_schedule_record(cfg: PipelineConfig, *, algo: str, stage: str) -> dict | None:
+    """What a selection record notes about the schedule: the config, what applied, and why nothing did. ``None``
+    without ``entropy_schedules``."""
+    if not cfg.entropy_schedules:
+        return None
+    applied = entropy_schedule_block(cfg, algo=algo, stage=stage)
+    return {'config': {prior: {'start': schedule.start, 'end': schedule.end}
+                       for prior, schedule in cfg.entropy_schedules.items()},
+            'applied': applied,
+            'note': None if algo in ENTROPY_ALGORITHMS
+            else f'entropy_schedules has no effect: {algo} has no entropy setting'}
+
+
 # --- Source digests -------------------------------------------------------------
 
 # The physics part of a run's sources: what decides the numbers a simulator gives for the same actions. A prior taken
@@ -953,6 +1095,59 @@ def _inside(key: str, name: str) -> str:
     return path
 
 
+def _job_data_files(root: Path, cfg, env: Mapping, heldout: str) -> list[tuple[str, str]]:
+    """``(key, path)`` of each data file a job source names: the dataset manifest under ``data/Workload``,
+    ``jobs.power_table`` and, for a generator dataset, the spec file its manifest records.
+
+    Every name is checked against the held-out portion before anything is opened: ``jobs.portion_file`` or
+    ``jobs.dataset`` naming it stops, and so does a manifest any of whose strings holds its name. A job source with
+    no ``jobs`` block or no ``jobs.dataset`` stops, and so does a manifest that cannot be read. A manifest not yet
+    written is skipped, as any missing file is here; preflight reports it. No stop prints the held-out name.
+    """
+    jobs = env.get('jobs')
+    if not isinstance(jobs, Mapping):
+        raise _digest_stop(f'{cfg.env_config} sets a job workload source but has no jobs block')
+    for key in ('portion_file', 'dataset'):
+        name = jobs.get(key)
+        if isinstance(name, str) and PurePosixPath(posixpath.normpath(name)).name == heldout:
+            raise _digest_stop(f'{cfg.env_config} names the held-out portion in jobs.{key}. No stage before the '
+                               'final one may read it, so the environment yaml must name another file')
+    dataset = jobs.get('dataset')
+    if not isinstance(dataset, str) or not dataset:
+        raise _digest_stop(f'{cfg.env_config} sets a job workload source but names no jobs.dataset, so its manifest '
+                           'cannot be hashed')
+    manifest_path = _inside('jobs.dataset', f'data/Workload/{dataset}')
+    named = [('jobs.dataset', manifest_path)]
+    power_table = jobs.get('power_table')
+    if isinstance(power_table, str) and power_table:
+        named.append(('jobs.power_table', power_table))
+    if not (Path(root) / manifest_path).is_file():
+        return named
+    try:
+        manifest = read_manifest(Path(root) / manifest_path)
+    except (OSError, ValueError, TypeError, yaml.YAMLError) as error:
+        detail = str(error).replace(heldout, '<the held-out portion>')
+        raise _digest_stop(f'the manifest jobs.dataset names cannot be read, so its names cannot be checked against '
+                           f'the held-out portion: {detail}') from None
+    if any(heldout in text for text in manifest_strings(manifest)):
+        raise _digest_stop(f'the manifest {dataset} names the held-out portion. A manifest names only the training '
+                           'portion, so prepare the dataset again')
+    # Both are name checks only: the held-out file is never opened here. A job run trains on traces.train and the
+    # final stage loads traces.heldout, which JobWorkloadManager._read_portion accepts only under this name pattern.
+    if cfg.traces.train != manifest.training['file']:
+        raise _digest_stop(f'traces.train is not the training portion the manifest {dataset} records, '
+                           f'{manifest.training["file"]}. A job-source run trains on that portion, and no stage '
+                           'before the final one may read the held-out portion')
+    if re.fullmatch(re.escape(manifest.dataset_id) + r'-h-[0-9a-f]{12}\.csv\.gz', heldout) is None:
+        raise _digest_stop(f'traces.heldout is not named like a held-out portion of dataset '
+                           f'{manifest.dataset_id!r} ({manifest.dataset_id}-h-<12 hex digits>.csv.gz), so the final '
+                           'stage could not load it')
+    spec_file = manifest.provenance.get('spec_file') if manifest.kind == 'generator' else None
+    if isinstance(spec_file, str) and spec_file:
+        named.append(('generator spec_file', spec_file))
+    return named
+
+
 def _named_data_files(root: Path, cfg) -> list[str]:
     """Every data file a run of ``cfg`` reads, relative to ``root``, in a fixed order, never the held-out trace.
 
@@ -960,6 +1155,8 @@ def _named_data_files(root: Path, cfg) -> list[str]:
     resolved as ``sustaindc_env.SustainDC`` resolves it, with ``EnvConfig``'s default for a key the yaml leaves out:
 
     * ``workload_file``, when the yaml names one, under ``data/Workload``; the pipeline trains on the training trace;
+    * for a job ``workload.source``, the files ``_job_data_files`` lists: the dataset manifest, the power table and a
+      generator's spec; the training portion is ``cfg.traces.train``;
     * the weather file of ``location``, ``utils_cf.obtain_paths``, under ``data/Weather``; PV reads the same file;
     * ``cintensity_file`` under ``data/CarbonIntensity``, or the location's own file when it is empty;
     * ``pricing.config_file``, relative to the dc-rl root, and for a ``time_series`` model the ``csv_file`` its
@@ -979,6 +1176,8 @@ def _named_data_files(root: Path, cfg) -> list[str]:
     named = [('traces.train', f'data/Workload/{cfg.traces.train}')]
     if isinstance(env.get('workload_file'), str) and env['workload_file']:
         named.append(('workload_file', f'data/Workload/{env["workload_file"]}'))
+    if workload_source_of(env) in JOB_SOURCES:
+        named += _job_data_files(root, cfg, env, heldout)
     location = value('location')
     try:
         carbon_location, weather = obtain_paths(str(location))

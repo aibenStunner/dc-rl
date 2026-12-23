@@ -516,7 +516,8 @@ def test_env_config_merges_and_validates_cooling_plant():
     assert EnvConfig({})['cooling_plant'] == {
         'model': 'legacy', 'crah_fan_w_per_cfm': 0.75, 'dry_cooler_fan_basis': 'code_minimum',
         'server_airflow': 'legacy', 'sizing_hvac': 'legacy',
-        'heat_rejection': 'dry_cooler', 'cycles_of_concentration': 3.0}
+        'heat_rejection': 'dry_cooler', 'cycles_of_concentration': 3.0,
+        'setpoint_step': 'escalating'}
     merged = EnvConfig({'cooling_plant': {'model': 'sourced'}})['cooling_plant']
     assert merged['model'] == 'sourced' and merged['crah_fan_w_per_cfm'] == 0.75
     for bad in ({'bogus': 1}, {'model': 'magic'}, 'sourced',

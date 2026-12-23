@@ -142,7 +142,7 @@ Exit codes
    * - 1
      - The pipeline refused or stopped: a named stop, a lineage refusal, a locked run directory, a run id with another config, a failed preflight. The line starts with ``refused:`` or ``stopped:``.
    * - 2
-     - A usage error: a bad flag, ``--new-run`` with ``--run-id``, an unknown algorithm or stage name, an opt-in algorithm without the flag, or a config that cannot be read. The line starts with ``usage error:``.
+     - A usage error: a bad flag, ``--new-run`` with ``--run-id``, an unknown algorithm or stage name, an opt-in algorithm without the flag, a config that cannot be read, or a stage outside the scope of a config's ``entropy_schedules``. The line starts with ``usage error:``.
    * - 130
      - An interrupt. The seeds were stopped and the lock was released first. The line reads ``interrupted: the seeds were stopped. Resume with:`` and the exact command. An interrupt before anything started reads ``interrupted: nothing was started, so there is nothing to resume``.
 
@@ -211,6 +211,9 @@ Configuration
    * - ``shared_hyperparameters.joint_lr``
      - ``1.0e-4``
      - Replaces ``lr`` in the joint stage for the same algorithms.
+   * - ``entropy_schedules``
+     - absent
+     - Optional. A mapping of a prior name to ``{start, end}``, each a finite number of at least 0, with ``end`` at most ``start``. The listed priors must come first in ``prior_order``. A listed prior's learner trains before update ``u`` of the prior's ``U`` updates, ``u = 0`` to ``U - 1``, with ``entropy_coef = start + (end - start) * u / (U - 1)``, so the first update runs at ``start`` and the last at ``end``. A one-update stage runs at ``start``. Only happo, haa2c and mappo have the knob; for any other algorithm the stage record's ``entropy_schedules.note`` says it has no effect. The key is part of the config digest, and a config without it writes seed configs byte-identical to before. While it is set, the pipeline runs only preflight, baselines and the listed priors. Any other stage is a usage error, exit 2, before anything is written, however the command reaches it: without ``--until-stage``, by ``--from-stage``, ``--run-id``, a bare resume, the printed resume line or ``--dry-run``. How a pair or joint stage would treat a scheduled agent is undecided. See :ref:`pipeline_cooling_explore`.
    * - ``budget.prior``
      - ``updates: 100``, ``n_rollout_threads: 16``, ``episode_length: 1024``, ``eval_every_updates: 10``, ``retain_top_k: 5``
      - The budget of a prior stage. ``updates`` counts training updates. A stage's environment steps are ``updates`` times ``episode_length`` times ``n_rollout_threads``, which is 1,638,400 here. ``eval_every_updates`` is the validation interval. ``retain_top_k`` is how many eligible candidates a seed keeps. All are positive integers. A prior has no ``warmup_updates`` key, because it starts from random weights.
@@ -492,7 +495,7 @@ A rerun resumes. Which run it resumes depends on the flags:
 - A run whose requested algorithms all have a ``report.md`` is finished, so the same command then starts a new run. A run of another config, or of the other kind, is never picked.
 - A new run id is made from the second the run starts. A command that makes an id already held by a run it did not pick is refused with ``run id <run-id> is already in use, by a run that started in this same second. Try again in a moment, or name the run with --run-id``.
 
-Every message that talks about resuming, an interrupt, a stop or a stale lock prints the exact command: ``python train_pipeline.py --config C`` followed, each only when the original command had it, by ``--algo``, ``--smoke``, ``--priors-from``, ``--wandb-mode``, ``--workers``, ``--continue-on-unready-prior`` and ``--allow-continuous-adapter``, and ending with ``--run-id ID``. ``--from-stage``, ``--until-stage``, ``--dry-run``, ``--new-run`` and ``--break-stale-lock`` are left out, because a resume runs every stage that is not done. A refusal or stop inside an algorithm's run is followed by ``after the cause is fixed, resume with:`` and that command.
+Every message that talks about resuming, an interrupt, a stop or a stale lock prints the exact command: ``python train_pipeline.py --config C`` followed, each only when the original command had it, by ``--algo``, ``--smoke``, ``--priors-from``, ``--wandb-mode``, ``--workers``, ``--continue-on-unready-prior`` and ``--allow-continuous-adapter``, and ending with ``--run-id ID``. ``--from-stage``, ``--until-stage``, ``--dry-run``, ``--new-run`` and ``--break-stale-lock`` are left out, because a resume runs every stage that is not done. A refusal or stop inside an algorithm's run is followed by ``after the cause is fixed, resume with:`` and that command. A run started with ``--until-stage`` therefore needs it typed again on every resume. With ``entropy_schedules`` set, the printed line is refused with exit 2 until it is.
 
 A stage is done when its ``selection.json`` exists, is registered in the manifest, matches the registered SHA-256, has the same smoke flag as the run, and carries the same inputs as today: the config SHA-256, the algorithm and every source digest. A record carries the inputs its stage started with, and a stage whose sources changed before its record was written stops and writes no record. A pair or joint stage is done only when the SHA-256 of each incoming actor also equals the one named by the record of the stage that produced it. A done stage is skipped. Nothing is overwritten.
 
@@ -580,15 +583,29 @@ The held-out trace
 The held-out trace is a real workload trace the agents never train on. It is named only by the config key ``traces.heldout``. Before the final stage, only the config and ``run.json`` name it.
 
 - Preflight checks that it exists with ``os.path.exists`` and never opens, reads or hashes it. No message names the file, only the folder.
-- A real run hashes it once, when the run id is created, and records the SHA-256 in ``run.json``. The final stage hashes it once more, compares the digest with ``run.json``, and scores nothing when they differ: ``the held-out trace has SHA-256 <actual>, and run.json recorded <recorded>. It is not the trace the run was frozen with, so nothing was scored``.
+- A real run hashes it once, when the run id is created, and records the SHA-256 in ``run.json``. A config that sets ``entropy_schedules`` never reaches the final stage, so its real run records ``null`` instead, as smoke does, and never opens the file. The final stage hashes it once more, compares the digest with ``run.json``, and scores nothing when they differ: ``the held-out trace has SHA-256 <actual>, and run.json recorded <recorded>. It is not the trace the run was frozen with, so nothing was scored``.
 - The source digests skip it. The seed configs always train on ``traces.train``. The report prints the SHA-256 digest ``run.json`` recorded and never names the trace.
 - The final stage scores two sets, once each, on the test months March, June, September and December. The held-out trace carries the headline verdict. The same months on the training trace are reported beside it, labelled previously viewed, not held out, because training draws from those months and earlier stages scored them. The report never calls the second set held out.
 - The rule floor, the cooling rule and the learner floor were picked on the training trace. They stay fixed on the held-out trace, which is part of what the test measures. The held-out trace tests unseen load only, because weather, carbon and tariff for those months appear in training.
+
+Job-source runs
+~~~~~~~~~~~~~~~
+
+A run whose environment yaml sets ``workload.source`` to ``job_trace`` or ``job_generator`` (:doc:`jobworkload`) uses the same config schema. ``traces.train`` and ``traces.heldout`` then name the two portion files of a prepared dataset, bare names directly under ``data/Workload``, and ``pipeline_env_args`` puts the phase's portion in ``jobs.portion_file`` instead of ``workload_file``. ``traces.train`` must be the training portion the dataset manifest records, and ``traces.heldout`` must be named like one of the dataset's held-out portions, ``<dataset_id>-h-<12 hex digits>.csv.gz``. Preflight checks both names before any training and never opens the held-out file. The thesis config and its environment are utilization runs and do not change.
+
+- Every rule above applies to the held-out portion unchanged: only ``traces.heldout`` and ``run.json`` name it, the source digests skip it, a real run hashes it once and the final stage hashes it again, smoke never opens it, and the report prints its SHA-256, never its name.
+- The source digests also hash the dataset manifest (``jobs.dataset``), the power table (``jobs.power_table``) and, for a generated dataset, the spec file its manifest records.
+- The run stops with a named reason, never naming the file, when ``jobs.portion_file`` or ``jobs.dataset`` in the environment yaml is the held-out portion, when any string in the manifest holds its name, when the manifest cannot be read, or when a job source has no ``jobs`` block or no ``jobs.dataset``.
+- The gates check that each seed config trains on ``traces.train`` through ``jobs.portion_file``, and the gate record's ``workload_file`` field holds the portion's name.
+
+The report adds one disclosure for a job source. A ``job_trace`` run says: "Job portions loop onto the simulator's calendar. The test jobs are unseen, but the four test months replay most of one held-out portion at different phases, under different weather, carbon and tariffs, so they are not four independent job samples." A ``job_generator`` run says instead: "The jobs come from the job-type generator, not an observed trace. The test jobs are new draws from the same generator spec as the training jobs. The 365-day held-out portion maps onto the calendar by second of the year, so each test month is scored on its own stretch of it, not on a replay at another phase."
 
 TensorBoard and W&B
 -------------------
 
 Each training seed writes TensorBoard files and, when W&B is not disabled, mirrors every scalar to a W&B run. The project comes from ``wandb.project``, the group is the pipeline run id, the job type is the stage, and the run name is ``<stage>-<algo>-s<seed>``. At each validation event a run logs the per-month and four-month bill, largest grid peak, demand charge, clamp and capacity steps, and eligibility, with the stage's reference lines at the same steps so they overlay. A pair stage also logs its frozen incoming pair, and the joint stage its frozen chain trio.
+
+A seed trained with ``entropy_schedules`` also logs ``train/update/actor/<agent>/entropy_coef`` at every update: the coefficient that update trained with, named by the learner, ``dc`` for the cooling agent. The other per-actor charts, ``train/update/actor/<name>/...``, take their names from the environment's ``agents`` list, which always holds all three agents, so actor ``i`` is labelled with the ``i``-th of them: a prior's one actor shows as ``ls``, whichever agent it is. ``train/agent0/...`` is the unambiguous series. A seed's ``logs/summary.json`` holds only ``add_scalars`` output (tensorboardX 2.6), so read these series from the event files or W&B.
 
 The baselines stage logs two more runs in the same group, ``baseline-noop`` and ``baseline-rule``, with job type ``baseline``. They write the same validation metric names the learners write, so their constant values overlay every learning curve. The report stage logs a summary run with job type ``pipeline``, whose tables hold the scored sets. The pipeline's own TensorBoard files are in ``<algo>/tb/``.
 
@@ -652,7 +669,25 @@ Learning rates
      - 5e-4 and 1e-3
      - 1e-4, opt-in only
 
-``gamma`` is 0.995 for every algorithm. ``entropy_coef`` is 0.1 and is written only for happo, haa2c and mappo, because no other algorithm yaml has the key. hatrpo has no such key, and hasac keeps its fixed ``alpha``. ``use_linear_lr_decay`` is false in every one of these algorithm yaml files, so no decay moves these rates. With one learner, happo and mappo both reduce to PPO, so under the shared settings their priors differ only in the yaml keys those settings leave alone. The report says so.
+``gamma`` is 0.995 for every algorithm. ``entropy_coef`` is 0.1 and is written only for happo, haa2c and mappo, because no other algorithm yaml has the key. hatrpo has no such key, and hasac keeps its fixed ``alpha``. ``use_linear_lr_decay`` is false in every one of these algorithm yaml files, so no decay moves these rates. With one learner, happo and mappo both reduce to PPO, so under the shared settings their priors differ only in the yaml keys those settings leave alone. The report says so. A config may also set ``entropy_schedules``, which replaces this fixed ``entropy_coef`` for a listed prior's learner with a falling one; see :ref:`pipeline_cooling_explore`.
+
+.. _pipeline_cooling_explore:
+
+The cooling exploration
+-----------------------
+
+``harl/configs/pipeline/thesis-cooling-explore.yaml`` trains the cooling agent alone, to see whether it learns a better policy than the rule when it explores early and commits late. It is ``thesis.yaml`` with three keys changed: ``env_config`` names ``harl/configs/envs_cfgs/sustaindc_pipeline_cooling_explore.yaml``, ``prior_order`` puts cooling first, and ``entropy_schedules: {cooling: {start: 0.1, end: 0.001}}`` lowers the cooling learner's coefficient linearly over its 100 updates. The environment is ``sustaindc_pipeline.yaml`` with one key added, ``cooling_plant.setpoint_step: fixed``. ``tests/test_pipeline_config.py`` pins both sets of differences, and that every prior-cooling seed config differs from the thesis run's only in ``algo.entropy_schedules`` (happo, haa2c and mappo) and ``env_args.cooling_plant.setpoint_step``. ``thesis.yaml`` and ``sustaindc_pipeline.yaml`` are unchanged.
+
+``cooling_plant.setpoint_step`` chooses how a cooling action moves the CRAC setpoint. ``escalating``, the default, is upstream's: repeated up presses move it further each time, so the fourth up press in a row moves 2 degrees and the fifth 3, while a down press always moves 1. ``fixed`` moves it by exactly the action's delta, one degree per press. The rule and noop months score the same bill under both settings, which ``tests/test_setpoint_step.py`` checks on January.
+
+Run it on the lab, in tmux, when no other run is live:
+
+.. code-block:: bash
+
+   python train_pipeline.py --config harl/configs/pipeline/thesis-cooling-explore.yaml \
+     --algo happo --until-stage prior-cooling --new-run --continue-on-unready-prior
+
+Its scope is the cooling prior. While ``entropy_schedules`` is set, every stage after ``prior-cooling`` is a usage error with exit code 2, before anything is written, so the printed resume line, which leaves ``--until-stage`` out, is refused. Resume by adding ``--until-stage prior-cooling --run-id <run-id>`` to the command. When no seed meets the prior bar, the rule in "Training, selection and criteria" above, ``--continue-on-unready-prior`` still lets prior-cooling write its selection record, with the best seed's winner as a headline below the bar, so the run ends with exit 0 and a record to compare. Nothing goes forward from it, because no later stage runs. When no seed has a strictly eligible event at all, the stage stops with exit 1 and writes no selection record, with or without the flag; that is still a valid outcome. ``--priors-from`` is not used: it marks every prior done, prior-cooling included, so nothing would train. A real run of this config never opens the held-out trace: ``run.json`` records its SHA-256 as ``null``, as a smoke run does, because the scope never reaches the final stage, the one stage that reads it.
 
 .. _pipeline_ablation:
 

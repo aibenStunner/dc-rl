@@ -4,6 +4,17 @@ Custom Workload Data
 
 By default, |F| includes workload traces from `Alibaba <https://github.com/alibaba/clusterdata>`_ and `Google <https://github.com/google/cluster-data>`_ data centers. These traces are used to simulate the tasks that the DC needs to process, providing a realistic and dynamic workload for benchmarking purposes.
 
+Workload sources
+-------------------
+
+``workload.source`` in the environment config picks one of three sources:
+
+  - ``utilization``, the default: an hourly utilization trace, described on this page. Leaving ``workload.source`` out selects it, and it behaves exactly as it always has.
+  - ``job_trace``: atomic jobs prepared from a real cluster trace, such as Helios.
+  - ``job_generator``: atomic jobs drawn from a job-type generator spec.
+
+The two job sources read a ``jobs`` block instead of ``workload_file`` and ``flexible_load``, and naming either of those with a job source is refused. :doc:`jobworkload` covers the job sources: the job table, preparing a dataset, the power table, what the observations and info mean, and how portions map onto the calendar.
+
 Data Source
 -------------------
 

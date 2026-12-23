@@ -43,10 +43,12 @@ from tests._harness import run_module_tests
 from harl.envs.sustaindc.pipeline_env import (
     PIPELINE_AGENTS, make_pipeline_env, validate_pipeline_block)
 from pipeline.config import (
-    AGENT_OF_PRIOR, ALGORITHM_GROUPS, PRIORS, SOURCE_GLOBS, expected_last_event,
+    AGENT_OF_PRIOR, ALGORITHM_GROUPS, ENTROPY_ALGORITHMS, PRIORS, SOURCE_GLOBS, EntropySchedule, FrozenMap,
+    check_entropy_schedule_scope, entropy_schedule_record, entropy_schedule_scope, expected_last_event,
     load_pipeline_config, pair_stage_name, pipeline_env_args, seed_config, source_digests,
     Traces, stage_kind, stage_learners, stage_names)
 from pipeline import config as config_module
+from pipeline import stages
 from pipeline.records import sha256_file
 from utils.utils_cf import obtain_paths
 
@@ -78,7 +80,7 @@ LOG_DIR = Path('/tmp/pipeline-config-test/happo/stages/x/seed-1/harl')
 COMMON = dict(log_dir=LOG_DIR, logger={}, allow_continuous_adapter=False, smoke=False)
 
 # The keys a generated seed config may move off its algorithm yaml, as dotted prefixes.
-OVERRIDDEN = ('algo.gamma', 'algo.entropy_coef', 'model.lr', 'model.critic_lr',
+OVERRIDDEN = ('algo.gamma', 'algo.entropy_coef', 'algo.entropy_schedules', 'model.lr', 'model.critic_lr',
               'train.num_env_steps', 'train.n_rollout_threads', 'train.episode_length',
               'train.eval_interval', 'train.actor_warmup_updates', 'train.init_actors',
               'eval.fixed_month_validation', 'logger', 'seed.seed')
@@ -678,6 +680,7 @@ def test_shipped_config_values_are_the_declared_ones():
     assert dataclasses.asdict(CFG.smoke) == {
         'updates': 2, 'pair_updates': 3, 'pair_warmup_updates': 1, 'joint_updates': 3, 'joint_warmup_updates': 1,
         'n_rollout_threads': 2, 'episode_length': 64, 'eval_every_updates': 1, 'months': (0,)}
+    assert CFG.entropy_schedules == {}
     # Every key of the file is commented, so a reader meets the meaning before the value.
     lines = _THESIS_YAML.read_text(encoding='utf-8').splitlines()
     for key in _raw():
@@ -880,6 +883,195 @@ def test_source_digests_refuse_what_they_cannot_hash_safely():
         _expect(PipelineStop, 'dc_config_file', source_digests, root, _tree_cfg('custom/outside.yaml'))
         (root / 'custom/nowhere.yaml').write_text('location: atlantis\n', encoding='utf-8')
         _expect(PipelineStop, 'location', source_digests, root, _tree_cfg('custom/nowhere.yaml'))
+
+
+# The cooling exploration run's per-agent entropy schedule (spec 2026-12-15-cooling-entropy-exploration).
+_SCHEDULED = {'cooling': {'start': 0.1, 'end': 0.001}}
+_COOLING_FIRST = ('cooling', 'workload', 'battery')
+
+
+def _with_schedule(schedules=_SCHEDULED, order=_COOLING_FIRST):
+    return _load_changed(lambda raw: raw.update(entropy_schedules=copy.deepcopy(schedules), prior_order=list(order)))
+
+
+def test_shipped_seed_configs_and_digest_are_unchanged_without_the_key():
+    golden = json.loads((_ROOT / 'tests/fixtures/entropy_schedules/thesis-seed-configs.json').read_text())
+    assert stages._config_sha256(CFG) == golden['config_sha256']
+    assert len(golden['seed_configs']) == 140
+    for key, digest in golden['seed_configs'].items():
+        algo, stage, kind = key.split('/')
+        config = _seed(algo, stage, smoke=kind == 'smoke', allow_continuous_adapter=True)
+        data = (json.dumps(config, indent=2, sort_keys=True) + '\n').encode('utf-8')
+        assert hashlib.sha256(data).hexdigest() == digest, f'{key}: regenerate only for an intended yaml change'
+
+
+def test_entropy_schedules_are_validated():
+    cases = [({'agent_dc': {'start': 0.1, 'end': 0.001}}, 'agent_dc'), ({}, 'at least one'),
+             ([0.1, 0.001], 'mapping'), ({'cooling': {'start': 0.1}}, 'end'),
+             ({'cooling': {'start': 0.1, 'end': 0.001, 'shape': 'linear'}}, 'shape'),
+             ({'cooling': {'start': -0.1, 'end': 0.0}}, 'start'), ({'cooling': {'start': 0.1, 'end': float('nan')}}, 'end'),
+             ({'cooling': {'start': True, 'end': 0.0}}, 'start'), ({'cooling': {'start': '0.1', 'end': 0.0}}, 'start'),
+             ({'cooling': {'start': 0.1, 'end': 0.2}}, 'at most start')]
+    for value, fragment in cases:
+        _expect(ValueError, 'entropy_schedules', _with_schedule, value)
+        _expect(ValueError, fragment, _with_schedule, value)
+    _expect(ValueError, 'prior_order', _with_schedule, _SCHEDULED, ('workload', 'cooling', 'battery'))
+    _expect(ValueError, 'prior_order', dataclasses.replace, CFG,                  # the thesis order puts workload first
+            entropy_schedules=FrozenMap({'cooling': EntropySchedule(0.1, 0.001)}))
+    assert _with_schedule({'cooling': {'start': 0.01, 'end': 0.01}}).entropy_schedules['cooling'] == EntropySchedule(0.01, 0.01)
+    assert _with_schedule({'cooling': {'start': 0.1, 'end': 0}}).entropy_schedules['cooling'].end == 0.0
+
+
+def test_entropy_schedule_scope_is_preflight_baselines_and_the_listed_priors():
+    cfg = _with_schedule()
+    assert entropy_schedule_scope(CFG) == ()
+    check_entropy_schedule_scope(CFG, stage_names(CFG))                  # no key: every stage may run
+    assert entropy_schedule_scope(cfg) == ('preflight', 'baselines', 'prior-cooling')
+    names = stage_names(cfg)
+    assert names[:3] == entropy_schedule_scope(cfg)
+    check_entropy_schedule_scope(cfg, names[:3])
+    for refused in names[3:]:                                            # other priors, pairs, joint, final, report
+        _expect(ValueError, f'so {refused} cannot run. Pass --until-stage prior-cooling',
+                check_entropy_schedule_scope, cfg, ('prior-cooling', refused))
+
+
+def test_entropy_schedule_reaches_the_cooling_prior_and_no_other_stage():
+    cfg = _with_schedule()
+    unscheduled = dataclasses.replace(cfg, entropy_schedules=FrozenMap({}))
+    for algo in ('happo', 'haa2c', 'mappo'):
+        section = _seed(algo, 'prior-cooling', cfg=cfg)['algo_args']['algo']
+        assert section['entropy_schedules'] == {'agent_dc': {'start': 0.1, 'end': 0.001}}
+        assert section['entropy_coef'] == 0.1
+    for algo in ('hatrpo', 'hasac', 'had3qn', 'haddpg', 'hatd3', 'maddpg', 'matd3'):
+        assert _seed(algo, 'prior-cooling', cfg=cfg, allow_continuous_adapter=True) == \
+            _seed(algo, 'prior-cooling', cfg=unscheduled, allow_continuous_adapter=True), algo
+    for algo in ALGORITHM_GROUPS:
+        for stage in ALL_STAGES:
+            if stage != 'prior-cooling':
+                _expect(ValueError, f'so {stage} cannot run', _seed, algo, stage, cfg=cfg,
+                        allow_continuous_adapter=True)
+
+
+def test_entropy_schedule_changes_the_digest_and_round_trips():
+    cfg = _with_schedule()
+    same_order = dataclasses.replace(CFG, prior_order=_COOLING_FIRST)
+    assert stages._config_sha256(cfg) != stages._config_sha256(same_order)
+    assert stages._config_sha256(dataclasses.replace(cfg, entropy_schedules=FrozenMap({}))) == \
+        stages._config_sha256(same_order)
+    assert pickle.loads(pickle.dumps(cfg)) == cfg and copy.deepcopy(cfg) == cfg
+
+
+def test_entropy_schedule_record_names_what_applied():
+    assert entropy_schedule_record(CFG, algo='happo', stage='prior-cooling') is None
+    cfg = _with_schedule()
+    assert entropy_schedule_record(cfg, algo='happo', stage='prior-cooling') == {
+        'config': _SCHEDULED, 'applied': {'agent_dc': {'start': 0.1, 'end': 0.001}}, 'note': None}
+    assert entropy_schedule_record(cfg, algo='hatrpo', stage='prior-cooling') == {
+        'config': _SCHEDULED, 'applied': {}, 'note': 'entropy_schedules has no effect: hatrpo has no entropy setting'}
+    _expect(ValueError, 'so prior-workload cannot run', entropy_schedule_record, cfg, algo='happo',
+            stage='prior-workload')
+
+
+# The cooling exploration's two yamls, beside the shipped thesis pair.
+_EXPLORE_YAML = _ROOT / 'harl/configs/pipeline/thesis-cooling-explore.yaml'
+_EXPLORE_ENV = 'harl/configs/envs_cfgs/sustaindc_pipeline_cooling_explore.yaml'
+
+
+def test_exploration_configs_differ_from_the_thesis_configs_only_in_the_declared_keys():
+    explore = yaml.safe_load(_EXPLORE_YAML.read_text(encoding='utf-8'))
+    assert _diff(_raw(), explore) == {
+        'env_config': ('harl/configs/envs_cfgs/sustaindc_pipeline.yaml', _EXPLORE_ENV),
+        'prior_order': (['workload', 'cooling', 'battery'], ['cooling', 'workload', 'battery']),
+        'entropy_schedules': (ABSENT, {'cooling': {'start': 0.1, 'end': 0.001}})}
+    assert _diff(_yaml('sustaindc_pipeline.yaml'), _yaml(Path(_EXPLORE_ENV).name)) == {
+        'cooling_plant.setpoint_step': (ABSENT, 'fixed')}
+    cfg = load_pipeline_config(_EXPLORE_YAML)
+    assert cfg.entropy_schedules == {'cooling': EntropySchedule(0.1, 0.001)} and cfg.env_config == _EXPLORE_ENV
+    assert entropy_schedule_scope(cfg) == ('preflight', 'baselines', 'prior-cooling') == stage_names(cfg)[:3]
+    lines = _EXPLORE_YAML.read_text(encoding='utf-8').splitlines()
+    for key in explore:                                     # every key commented, as in thesis.yaml
+        index = next(i for i, line in enumerate(lines) if line.startswith(f'{key}:'))
+        assert lines[index - 1].lstrip().startswith('#'), key
+
+
+def test_exploration_prior_cooling_seed_configs_differ_from_the_controls_only_by_schedule_and_setpoint_step():
+    explore = load_pipeline_config(_EXPLORE_YAML)
+    schedule = {'agent_dc': {'start': 0.1, 'end': 0.001}}
+    for algo in ALGORITHM_GROUPS:
+        for seed in CFG.seeds:
+            for smoke in (False, True):
+                control = _seed(algo, 'prior-cooling', seed, smoke=smoke, allow_continuous_adapter=True)
+                ours = _seed(algo, 'prior-cooling', seed, cfg=explore, smoke=smoke, allow_continuous_adapter=True)
+                expected = {'env_args.cooling_plant.setpoint_step': (ABSENT, 'fixed')}
+                if algo in ENTROPY_ALGORITHMS:
+                    expected['algo_args.algo.entropy_schedules'] = (ABSENT, schedule)
+                assert _diff(control, ours) == expected, (algo, seed, smoke)
+
+
+def test_exploration_baseline_scoring_config_matches_the_controls_apart_from_the_schedule():
+    # Baselines and final score with _scoring_seed_config's algo_args, built from the first prior: prior-workload for
+    # thesis.yaml, prior-cooling for the exploration. Apart from the cooling schedule they must be the same, so the
+    # two runs' rule and all-noop bills stay like for like (plan Review Focus 5).
+    explore = load_pipeline_config(_EXPLORE_YAML)
+    assert CFG.prior_order[0] != explore.prior_order[0] == 'cooling'
+    schedule = {'agent_dc': {'start': 0.1, 'end': 0.001}}
+    with tempfile.TemporaryDirectory() as tmp:
+        for algo in ALGORITHM_GROUPS:
+            for smoke in (False, True):
+                def scoring(cfg):
+                    ctx = SimpleNamespace(cfg=cfg, algo=algo, algo_dir=Path(tmp) / algo,
+                                          allow_continuous_adapter=True, smoke=smoke)
+                    return stages._scoring_seed_config(ctx)['algo_args']
+                expected = {'algo.entropy_schedules': (ABSENT, schedule)} if algo in ENTROPY_ALGORITHMS else {}
+                assert _diff(scoring(CFG), scoring(explore)) == expected, (algo, smoke)
+
+
+# The clamp penalty run (docs/superpowers/specs/2026-12-21-cooling-clamp-penalty-design.md): the exploration with
+# reward.clamp_weight raised from 10.0 to 1000.0 and nothing else, so it compares with the exploration on one change.
+_CLAMP_YAML = _ROOT / 'harl/configs/pipeline/thesis-cooling-clamp.yaml'
+_CLAMP_ENV = 'harl/configs/envs_cfgs/sustaindc_pipeline_cooling_clamp.yaml'
+
+
+def test_clamp_configs_differ_from_the_exploration_configs_only_in_the_clamp_weight():
+    explore = yaml.safe_load(_EXPLORE_YAML.read_text(encoding='utf-8'))
+    clamp = yaml.safe_load(_CLAMP_YAML.read_text(encoding='utf-8'))
+    assert _diff(explore, clamp) == {'env_config': (_EXPLORE_ENV, _CLAMP_ENV)}
+    assert _diff(_yaml(Path(_EXPLORE_ENV).name), _yaml(Path(_CLAMP_ENV).name)) == {
+        'reward.clamp_weight': (10.0, 1000.0)}
+    assert _yaml(Path(_CLAMP_ENV).name)['reward']['capacity_weight'] == 1000.0   # the two gates weigh the same
+    cfg = load_pipeline_config(_CLAMP_YAML)
+    assert cfg.entropy_schedules == {'cooling': EntropySchedule(0.1, 0.001)} and cfg.env_config == _CLAMP_ENV
+    assert entropy_schedule_scope(cfg) == ('preflight', 'baselines', 'prior-cooling') == stage_names(cfg)[:3]
+    lines = _CLAMP_YAML.read_text(encoding='utf-8').splitlines()
+    for key in clamp:                                       # every key commented, as in thesis.yaml
+        index = next(i for i, line in enumerate(lines) if line.startswith(f'{key}:'))
+        assert lines[index - 1].lstrip().startswith('#'), key
+
+
+def test_clamp_prior_cooling_seed_configs_differ_from_the_explorations_only_in_the_clamp_weight():
+    explore = load_pipeline_config(_EXPLORE_YAML)
+    clamp = load_pipeline_config(_CLAMP_YAML)
+    for algo in ALGORITHM_GROUPS:
+        for seed in CFG.seeds:
+            for smoke in (False, True):
+                theirs = _seed(algo, 'prior-cooling', seed, cfg=explore, smoke=smoke, allow_continuous_adapter=True)
+                ours = _seed(algo, 'prior-cooling', seed, cfg=clamp, smoke=smoke, allow_continuous_adapter=True)
+                assert _diff(theirs, ours) == {'env_args.reward.clamp_weight': (10.0, 1000.0)}, (algo, seed, smoke)
+
+
+def test_clamp_baseline_scoring_config_matches_the_explorations():
+    # Baselines score with _scoring_seed_config's algo_args, so equal algo_args keep the two runs' rule and
+    # all-noop bills like for like; bills never read reward weights.
+    explore = load_pipeline_config(_EXPLORE_YAML)
+    clamp = load_pipeline_config(_CLAMP_YAML)
+    with tempfile.TemporaryDirectory() as tmp:
+        for algo in ALGORITHM_GROUPS:
+            for smoke in (False, True):
+                def scoring(cfg):
+                    ctx = SimpleNamespace(cfg=cfg, algo=algo, algo_dir=Path(tmp) / algo,
+                                          allow_continuous_adapter=True, smoke=smoke)
+                    return stages._scoring_seed_config(ctx)['algo_args']
+                assert _diff(scoring(explore), scoring(clamp)) == {}, (algo, smoke)
 
 
 if __name__ == "__main__":

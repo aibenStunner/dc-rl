@@ -1,0 +1,55 @@
+# Job-type generator spec, an EXAMPLE (job-level workload plan). Every value below except power_table is an
+# illustrative choice, not fitted to any trace: edit pools, target_utilization and the classes before a real run.
+# Run from dc-rl/ (the spec must lie inside dc-rl so runs hash it):
+#   $PY -I utils/jobs/prepare.py generator --spec data/Jobs/generator_example.yaml --out-dir data/Workload
+schema_version: 1
+dataset_id: gen-example
+seed: 20261218
+# Watts come from this table, by each class's type; the spec never repeats a watt figure.
+power_table: data/Jobs/dgx_h100_h200_power.yaml
+# Units per pool. Set it to the facility's units for the pool (the env config's jobs.pools) so the scaling ratio is 1.
+pools:
+  gpu: 6000
+# Target mean utilization per pool, offered load before any capacity blocking.
+target_utilization:
+  gpu: 0.6
+# Job classes. type is the job type written to the table (default: the class name) and must have an
+# active_w_per_unit in the power table. units and runtime_s are {discrete: [[value, weight], ...]} or
+# {lognormal: {mu, sigma, min, max}} (clipped to [min, max]). share is the class's share of its pool's unit-hours;
+# shares per pool sum to 1. profile is 7 rows (Monday first) of 24 hourly multipliers, normalised to mean 1.
+# max_delay_s null means 86,400 s for a deferrable class and 0 otherwise.
+types:
+  urgent:
+    type: gpu_job
+    pool: gpu
+    units: {discrete: [[1, 0.3], [8, 0.5], [64, 0.2]]}
+    runtime_s: {lognormal: {mu: 8.9, sigma: 1.2, min: 300, max: 1209600}}
+    priority_class: 0
+    deferrable: false
+    max_delay_s: null
+    share: 0.7
+    profile:
+      - [0.6, 0.6, 0.6, 0.6, 0.6, 0.6, 0.6, 0.6, 1.4, 1.4, 1.4, 1.4, 1.4, 1.4, 1.4, 1.4, 1.4, 1.4, 1.4, 0.9, 0.9, 0.9, 0.9, 0.9]
+      - [0.6, 0.6, 0.6, 0.6, 0.6, 0.6, 0.6, 0.6, 1.4, 1.4, 1.4, 1.4, 1.4, 1.4, 1.4, 1.4, 1.4, 1.4, 1.4, 0.9, 0.9, 0.9, 0.9, 0.9]
+      - [0.6, 0.6, 0.6, 0.6, 0.6, 0.6, 0.6, 0.6, 1.4, 1.4, 1.4, 1.4, 1.4, 1.4, 1.4, 1.4, 1.4, 1.4, 1.4, 0.9, 0.9, 0.9, 0.9, 0.9]
+      - [0.6, 0.6, 0.6, 0.6, 0.6, 0.6, 0.6, 0.6, 1.4, 1.4, 1.4, 1.4, 1.4, 1.4, 1.4, 1.4, 1.4, 1.4, 1.4, 0.9, 0.9, 0.9, 0.9, 0.9]
+      - [0.6, 0.6, 0.6, 0.6, 0.6, 0.6, 0.6, 0.6, 1.4, 1.4, 1.4, 1.4, 1.4, 1.4, 1.4, 1.4, 1.4, 1.4, 1.4, 0.9, 0.9, 0.9, 0.9, 0.9]
+      - [0.7, 0.7, 0.7, 0.7, 0.7, 0.7, 0.7, 0.7, 0.7, 0.7, 0.7, 0.7, 0.7, 0.7, 0.7, 0.7, 0.7, 0.7, 0.7, 0.7, 0.7, 0.7, 0.7, 0.7]
+      - [0.7, 0.7, 0.7, 0.7, 0.7, 0.7, 0.7, 0.7, 0.7, 0.7, 0.7, 0.7, 0.7, 0.7, 0.7, 0.7, 0.7, 0.7, 0.7, 0.7, 0.7, 0.7, 0.7, 0.7]
+  flexible:
+    type: gpu_job
+    pool: gpu
+    units: {discrete: [[8, 0.5], [32, 0.5]]}
+    runtime_s: {lognormal: {mu: 9.6, sigma: 1.0, min: 600, max: 1209600}}
+    priority_class: 3
+    deferrable: true
+    max_delay_s: null
+    share: 0.3
+    profile:
+      - [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1]
+      - [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1]
+      - [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1]
+      - [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1]
+      - [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1]
+      - [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1]
+      - [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1]

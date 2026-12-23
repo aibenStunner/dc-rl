@@ -46,7 +46,7 @@ runs under one lock. ``--dry-run``, ``status`` and ``compare`` take no lock and 
 Exit codes. 0 when the run, or the command, finished. 1 when the pipeline refused or stopped: a
 ``PipelineStop``, a lineage refusal, a locked run directory, a run id with another config, a failed preflight.
 2 for a usage error: a bad flag, an unknown algorithm or stage name, an opt-in algorithm without
-``--allow-continuous-adapter``, a config that cannot be read.
+``--allow-continuous-adapter``, a config that cannot be read, a stage outside ``entropy_schedules``' scope.
 130 after an interrupt, once the seeds are stopped.
 
 Seams of ``main``, for tests: ``trainer``, ``scorer``, ``workload_dir``, ``netrc_path``, ``stream``, ``now``,
@@ -75,6 +75,7 @@ from pipeline.config import (
     ALGORITHM_GROUPS,
     ROOT,
     PipelineConfig,
+    check_entropy_schedule_scope,
     _training_budget,
     _validation_block,
     parse_pipeline_config,
@@ -288,14 +289,17 @@ def write_run_json(run_root: Path, *, run_id: str, cfg: PipelineConfig, config_t
     cooling plant the run resolves.
 
     The training trace is hashed. The held-out trace is hashed here, once, in a real run, and in a smoke run its
-    entry is the file name with ``sha256`` ``null``, and the file is never opened. ``cooling_plant`` is the block
+    entry is the file name with ``sha256`` ``null``, and the file is never opened. A config with ``entropy_schedules``
+    records it the smoke way too: its scope never reaches the final stage, the one reader of that SHA-256, so it never
+    opens the file. ``cooling_plant`` is the block
     ``report.resolve_run_cooling_plant`` resolves from ``cfg.env_config``. The report reads it from here, so a later
     edit to the yaml never changes how a finished run says it was cooled.
     """
     plant = report.resolve_run_cooling_plant(cfg, smoke=smoke, stage='run')
     folder = Path(workload_dir)
     train = _hash_trace(folder / cfg.traces.train, preflight.training_trace_missing(folder))
-    heldout = None if smoke else _hash_trace(folder / cfg.traces.heldout, preflight.heldout_trace_missing(folder))
+    unread = smoke or bool(cfg.entropy_schedules)
+    heldout = None if unread else _hash_trace(folder / cfg.traces.heldout, preflight.heldout_trace_missing(folder))
     payload = {
         'run_id': run_id,
         'created': now().isoformat(timespec='seconds'),
@@ -630,6 +634,13 @@ def _run(argv, *, trainer, scorer, workload_dir, results_root, seams, out, clock
     cfg, config_text, config_sha256 = _load_config(args.config)
     names = list(stage_names(cfg))
     _validate_bounds(names, args.from_stage, args.until_stage)
+    first = names.index(args.from_stage) if args.from_stage else 0
+    last = names.index(args.until_stage) if args.until_stage else len(names) - 1
+    try:
+        # Before the run is found, the dry run, the folder, the lock and run.json, so a refusal writes nothing.
+        check_entropy_schedule_scope(cfg, names[first:last + 1])
+    except ValueError as error:
+        raise UsageError(str(error)) from None
 
     mode = resolve_wandb_mode(cfg, smoke=args.smoke, requested=args.wandb_mode)
     root = Path(results_root) if results_root is not None else results_root_for(cfg, args.smoke)
@@ -853,7 +864,9 @@ def _status(argv, out, clock) -> int:
     heldout = run['trace_sha256']['heldout']['sha256']
     view.banner('status', run_dir.name, 'smoke' if smoke else 'real')
     view.info(f'config SHA-256 {run["config_sha256"]} · seeds {", ".join(str(seed) for seed in cfg.seeds)}')
-    view.info('held-out trace SHA-256 ' + ('recorded' if heldout else 'not recorded, a smoke run never opens it'))
+    unrecorded = ('not recorded, a smoke run never opens it' if smoke
+                  else 'not recorded, this config never reaches the final stage')
+    view.info('held-out trace SHA-256 ' + ('recorded' if heldout else unrecorded))
     holder = run_dir / 'run.lock'
     if holder.is_file():
         try:

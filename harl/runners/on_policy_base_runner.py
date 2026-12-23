@@ -23,6 +23,7 @@ from harl.utils.envs_tools import (
 from harl.utils.models_tools import init_device
 from harl.utils.configs_tools import init_dir, save_config
 from harl.utils.pretrained_actors import actor_warmup_updates, build_initial_actor, initial_actor_entries
+from harl.utils.entropy_schedule import actor_entropy_schedules, entropy_coef_at, require_entropy_knob
 from harl.envs import LOGGER_REGISTRY
 from harl.envs.sustaindc.metrics import build_trace_row, write_trace_csv
 from harl.envs.sustaindc.sequential import sequential_battery_index
@@ -220,6 +221,12 @@ class OnPolicyBaseRunner(ValidationMixin):
                     )
                 self.actor.append(agent)
 
+        # Per-agent linear entropy schedules (algo.entropy_schedules), applied in run() beside lr_decay.
+        self.entropy_schedules = actor_entropy_schedules(
+            algo_args, env_args, self.num_agents, share_param=self.share_param
+        )
+        require_entropy_knob(self.actor, self.entropy_schedules, args["algo"])
+
         # if self.algo_args["render"]["use_render"] is False:  # train, not render
         self.actor_buffer = []
         for agent_id in range(self.num_agents):
@@ -291,6 +298,7 @@ class OnPolicyBaseRunner(ValidationMixin):
                     for agent_id in range(self.num_agents):
                         self.actor[agent_id].lr_decay(episode, episodes)
                 self.critic.lr_decay(episode, episodes)
+            self.apply_entropy_schedules(episode, episodes)
 
             self.logger.episode_init(
                 episode
@@ -385,6 +393,23 @@ class OnPolicyBaseRunner(ValidationMixin):
                 self.render()
 
             self.after_update()
+
+    def apply_entropy_schedules(self, episode, episodes):
+        """Set each scheduled actor's entropy_coef for update ``episode`` (from 1) of ``episodes``, and log it.
+
+        An actor without a schedule keeps its own entropy_coef, and a runner without schedules does nothing.
+        """
+        schedules = getattr(self, "entropy_schedules", {})
+        if not schedules:
+            return
+        train = self.algo_args["train"]
+        step = episode * train["episode_length"] * train["n_rollout_threads"]
+        for index, (agent, start, end) in schedules.items():
+            coef = entropy_coef_at(start, end, episode - 1, episodes)
+            self.actor[index].entropy_coef = coef
+            self.writter.add_scalar(
+                f"train/update/actor/{agent.removeprefix('agent_')}/entropy_coef", coef, step
+            )
 
     def warmup(self):
         """Warm up the replay buffer."""

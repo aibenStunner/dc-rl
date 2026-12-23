@@ -259,6 +259,25 @@ Without `--allow-continuous-adapter` the four continuous algorithms are a usage 
 usage error: haddpg acts on continuous actions and runs only behind the three-bin adapter. Pass --allow-continuous-adapter to use it
 ```
 
+### Cooling exploration
+
+`harl/configs/pipeline/thesis-cooling-explore.yaml` trains the cooling agent alone, with a falling entropy coefficient and fixed one-degree setpoint steps, so its cooling prior compares with the thesis run's. Check it, then run it on the lab when no other run is live:
+
+```bash
+python train_pipeline.py --config harl/configs/pipeline/thesis-cooling-explore.yaml \
+  --algo happo --until-stage prior-cooling --new-run --continue-on-unready-prior --dry-run
+python train_pipeline.py --config harl/configs/pipeline/thesis-cooling-explore.yaml \
+  --algo happo --until-stage prior-cooling --new-run --continue-on-unready-prior
+```
+
+- Scope: the cooling prior only. Any other stage, the printed resume line included (it leaves `--until-stage` out), is refused with exit code 2 before anything is written. Resume with `--until-stage prior-cooling --run-id <run-id>`.
+- The held-out trace is never opened: `run.json` records its SHA-256 as `null`, as a smoke run does, because the scope never reaches the final stage.
+- With `--continue-on-unready-prior`, prior-cooling writes its selection record even when no seed meets the prior bar. When no seed has an eligible checkpoint at all, it stops with exit 1 and no record, which is still a valid outcome.
+- `entropy_schedules: {cooling: {start: 0.1, end: 0.001}}` lowers the cooling learner's `entropy_coef` linearly over the prior's updates, for happo, haa2c and mappo.
+- `cooling_plant.setpoint_step: fixed`, in `sustaindc_pipeline_cooling_explore.yaml`, moves the setpoint by exactly each action's delta. The default, `escalating`, is upstream's run-length scaling.
+
+`thesis.yaml` and `sustaindc_pipeline.yaml` are unchanged. See the Sphinx section "The cooling exploration" in `sphinx/usage/pipeline.rst`.
+
 ### Where the results land
 
 ```text

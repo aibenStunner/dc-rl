@@ -104,6 +104,8 @@ DRY_COOLER_FAN_BASES = ('code_minimum', 'energyplus_autosize')
 # Heat rejection under model 'sourced': 'dry_cooler' is the air-cooled plant above,
 # 'cooling_tower' the water-cooled plant in envs/water_cooled_plant.py.
 HEAT_REJECTION_MODES = ('dry_cooler', 'cooling_tower')
+# How a cooling action moves the CRAC setpoint, see dc_gym._next_setpoint.
+SETPOINT_STEP_MODES = ('escalating', 'fixed')
 # Cooling-tower blowdown: the tower's cycles of concentration, E+ IDD default 3.0, minimum
 # 2.0 (sources table row 44, 45; report 2026-12-12-water-cooled-plant-sources.md).
 MIN_CYCLES_OF_CONCENTRATION = 2.0
@@ -123,6 +125,10 @@ COOLING_PLANT_DEFAULTS = {
     'heat_rejection': 'dry_cooler',
     # Used only by 'cooling_tower', where it sets blowdown.
     'cycles_of_concentration': 3.0,
+    # 'escalating' keeps upstream's run-length scaling: a fourth same-direction up
+    # press moves the setpoint by 2 degrees instead of 1. 'fixed' moves it by exactly
+    # the action's delta every time. Independent of model.
+    'setpoint_step': 'escalating',
 }
 SIZING_HVAC_MODES = ('legacy', 'plant')
 _FLOW_CLAMP_TOL = 1e-9
@@ -447,6 +453,9 @@ def resolve_cooling_plant(cfg):
             or not math.isfinite(cycles) or cycles < MIN_CYCLES_OF_CONCENTRATION):
         raise ValueError('cooling_plant.cycles_of_concentration must be a finite number of at least '
                          f'{MIN_CYCLES_OF_CONCENTRATION}')
+    setpoint_step = merged['setpoint_step']
+    if not isinstance(setpoint_step, str) or setpoint_step not in SETPOINT_STEP_MODES:
+        raise ValueError(f'cooling_plant.setpoint_step must be one of {SETPOINT_STEP_MODES}')
     if heat_rejection == 'cooling_tower' and merged['model'] != 'sourced':
         raise ValueError("cooling_plant.heat_rejection 'cooling_tower' needs cooling_plant.model "
                          "'sourced': the legacy plant has no water-cooled variant and keeps "

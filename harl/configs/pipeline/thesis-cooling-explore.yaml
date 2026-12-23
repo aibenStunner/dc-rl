@@ -1,0 +1,126 @@
+# The cooling exploration of the 2026-12-15 design
+# (docs/superpowers/specs/2026-12-15-cooling-entropy-exploration-design.md): the cooling agent
+# alone, trained with a falling entropy coefficient and fixed one-degree setpoint steps. It is
+# thesis.yaml with env_config, prior_order and entropy_schedules changed and nothing else, so
+# its baselines and its cooling prior compare with the thesis run's. Run it as
+#   python train_pipeline.py --config harl/configs/pipeline/thesis-cooling-explore.yaml
+#     --algo happo --until-stage prior-cooling --new-run --continue-on-unready-prior
+# While entropy_schedules is set, every stage after prior-cooling is a usage error (exit 2),
+# so a resume is typed with --until-stage prior-cooling --run-id <run id>. This file is frozen
+# into the run when the run id is created, with its SHA-256. Every key is read by
+# pipeline/config.py, which refuses an unknown key, a missing key and a wrong type.
+
+# The file format. Only 1 exists.
+schema_version: 1
+
+# Where run directories go, relative to dc-rl. Each run is results/pipeline/<run-id>/. A
+# smoke run goes to results/pipeline-smoke/ instead.
+results_root: results/pipeline
+
+# The environment, relative to dc-rl: sustaindc_pipeline.yaml, the A10 sourced physics stack
+# with the trio_lockstep reward, plus cooling_plant.setpoint_step: fixed, so each cooling
+# action moves the setpoint by exactly its own delta.
+env_config: harl/configs/envs_cfgs/sustaindc_pipeline_cooling_explore.yaml
+
+# The training seeds. Each stage trains each seed in its own process. The seed sets the
+# training only. Validation always runs at scenario_seed.
+seeds: [1, 2, 3]
+
+# The scenario seed of the validation, selection and test months. It is the seed every
+# earlier A-series stage scored its months at.
+scenario_seed: 102
+
+# The order the three prior stages run in. Cooling comes first, so the run trains the cooling
+# prior and no other agent: entropy_schedules requires its priors first, and its scope ends at
+# them. It must name workload, cooling and battery once each.
+prior_order: [cooling, workload, battery]
+
+# The order the three pair stages run in. The stages form a chain, each starting from the
+# latest version of both its agents, so order matters. It must name each of the three pairs
+# once, each written in workload, cooling, battery order.
+pair_order: [[workload, battery], [workload, cooling], [cooling, battery]]   # D11: the three pairs, each once, each in prior order
+
+# What each agent does when it is not learning, rule or noop. A prior stage trains one agent
+# beside the other two on these settings. A pair stage trains two agents beside the third on
+# its setting. The joint stage has no partner.
+partners: {workload: rule, cooling: rule, battery: rule}
+
+# The declared parameters of the rule partners. The pipeline never tunes them. They were
+# calibrated in A10 beside the A8 battery, and the report says so. workload_floor_kw is both
+# the peak-cap rule's floor and the learning workload agent's floor, and cooling_setpoint_c
+# is the cooling rule's target. battery_recharge_soc is the state of charge below which the
+# battery rule recharges. The rule fixes it at 0.5, and the loader refuses any other value.
+rules: {workload_floor_kw: 5000.0, cooling_setpoint_c: 15.0, battery_recharge_soc: 0.5}
+
+# The shared task settings every algorithm trains with. gamma is the discount. lr is the actor
+# learning rate and critic_lr the critic's. entropy_coef applies to happo, haa2c and mappo
+# only. pair_lr and joint_lr replace lr in the pair stages and the joint stage for each
+# algorithm whose lr drives its policy. Every other algorithm key stays at its yaml value.
+shared_hyperparameters: {gamma: 0.995, lr: 3.0e-4, critic_lr: 3.0e-4, entropy_coef: 0.1, pair_lr: 1.0e-4, joint_lr: 1.0e-4}
+
+# Optional. A prior's learner trains with an entropy coefficient that falls linearly from
+# start, at its first update, to end, at its last. Here the cooling agent falls from 0.1 to
+# 0.001 over the prior's updates. It has no effect for an algorithm without entropy_coef
+# (hatrpo and the off-policy ones), and the stage record says so. While it is set, only
+# preflight, baselines and prior-cooling may run.
+entropy_schedules: {cooling: {start: 0.1, end: 0.001}}
+
+# The training budget of each stage kind. updates is the number of training updates.
+# n_rollout_threads and episode_length set the transitions per update, so a stage's
+# environment steps are updates x episode_length x n_rollout_threads. eval_every_updates is
+# the validation interval in updates. retain_top_k is how many eligible candidates a run
+# keeps. warmup_updates, in the pair and joint stages only, is the number of leading updates
+# that train only the new critic while every actor stays still. Validation reports during
+# warm-up are records, never candidates.
+budget:
+  prior: {updates: 100, n_rollout_threads: 16, episode_length: 1024, eval_every_updates: 10, retain_top_k: 5}
+  pair: {updates: 120, warmup_updates: 20, n_rollout_threads: 16, episode_length: 1024, eval_every_updates: 10, retain_top_k: 5}
+  joint: {updates: 120, warmup_updates: 20, n_rollout_threads: 16, episode_length: 1024, eval_every_updates: 10, retain_top_k: 5}
+
+# The criteria the selection and the final stage judge by. They are fixed here before any
+# training. prior_bar_noop_fraction is the margin of a prior's bar, as a fraction of the
+# all-noop sum: a headline passes when its four-month bill is at most its own rule's plus this
+# share. team_min_months_below is how many of the four months a pair or joint headline must
+# beat its comparator in. team_demand_tolerance_c is the half cent by which its billed demand
+# charge may exceed the comparator's in any month. reconciliation_tolerance_c is the largest
+# gap, in cents, between the wrapper's monthly bill and the plain simulator path, which is $1.
+criteria: {prior_bar_noop_fraction: 0.001, team_min_months_below: 3, team_demand_tolerance_c: 0.5, reconciliation_tolerance_c: 100.0}
+
+# The month starts, as init days of a non-leap year, with scenario_seed. validation is
+# January, April, July and October. Training validates on these and selects checkpoints on
+# them. selection is February, May, August and November, a secondary readout. test is March,
+# June, September and December, scored once, in the final stage. The three sets must not
+# overlap.
+months: {validation: [0, 90, 181, 273], selection: [31, 120, 212, 304], test: [59, 151, 243, 334]}
+
+# The workload traces under data/Workload/. train is what every stage before the final stage
+# uses. heldout is the unseen trace the final stage scores first. Only this file and run.json
+# name the held-out trace.
+traces: {train: Alibaba_CPU_Data_Hourly_1.csv, heldout: Alibaba_CPU_Data_Hourly_2.csv}
+
+# Weights and Biases. mode is online, offline or disabled, and --wandb-mode overrides it. A
+# smoke run uses offline in place of online. project is the W&B project, and entity is null
+# to use the logged-in account. The login is the user's own wandb login on the lab. Nothing
+# here holds a credential.
+wandb: {mode: online, project: sustaindc-pipeline, entity: null}
+
+# The smoke run, a tiny pass through every stage to prove the chain end to end. updates is a
+# prior stage's updates. pair_updates, pair_warmup_updates, joint_updates and
+# joint_warmup_updates are those of the pair and joint stages. n_rollout_threads,
+# episode_length and eval_every_updates apply to every stage. months lists the validation
+# month starts to score, and every one must be a validation month. Smoke never scores a test
+# month and never opens the held-out trace.
+smoke: {updates: 2, pair_updates: 3, pair_warmup_updates: 1, joint_updates: 3, joint_warmup_updates: 1, n_rollout_threads: 2, episode_length: 64, eval_every_updates: 1, months: [0]}
+
+# The number of processes that score months in parallel, one month per fresh process.
+workers: 12
+
+# The A10 records this run must never change, as {path relative to dc-rl: sha256}. They are
+# the C1 gate and selection, the C2 transfer gate and selection, and the physics baseline,
+# all at scenario seed 102. Preflight and the report check each one.
+locked_records:
+  results/matched-evaluations/a10-c1-gate-seed102.json: f4d23d68b2ca37ffb81bc347fe64edee89d01223d292c7236d49f407925eec0f
+  results/matched-evaluations/a10-c1-selection-seed102.json: eee0e12c65e72f73c9a86e01e4ad4325beb2adbc4d7aac3081154210fd1a918e
+  results/matched-evaluations/a10-c2-selection-seed102.json: 44b07bc7588e119150ff87a6d1b7f7a5d9fc041665e46dec4826aa7b33fd34ed
+  results/matched-evaluations/a10-c2-transfer-gate-seed102.json: d749c963cff4eb877b559b736fa1b756ade333613b5662844fa7011c8f955436
+  results/matched-evaluations/a10-physics-baseline-seed102.json: 25a048167a7800cb3f5dac89c70f490f808630fd21cfd8100a5c33f4a146c5ac

@@ -43,6 +43,7 @@ import sys
 import textwrap
 import uuid
 from pathlib import Path
+from types import SimpleNamespace
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(_REPO_ROOT) not in sys.path:
@@ -53,6 +54,7 @@ from harl.envs.sustaindc import fixed_month_validation as fmv
 from harl.utils.validation_scalars import SOURCE_GATE_KEYS
 from pipeline import stages
 from pipeline.config import ROOT, THESIS_YAML, expected_last_event, load_pipeline_config
+from pipeline.config import EntropySchedule, FrozenMap, stage_names
 from pipeline.config import source_digests as real_source_digests
 from pipeline.console import Console
 from pipeline.lineage import ActorRef
@@ -1323,6 +1325,39 @@ def test_joint_comparator_is_the_adjusted_bill_and_demand_has_the_configured_tol
         assert [item['b'] for item in criteria] == [True, False, True], criteria
         assert [item['met'] for item in criteria] == [True, False, False]
         assert (record['headline']['seed'], record['headline']['event']) == (1, 1)
+
+
+# The cooling exploration run's per-agent entropy schedule (spec 2026-12-15-cooling-entropy-exploration).
+_SCHEDULED_CFG = dataclasses.replace(CFG, prior_order=('cooling', 'workload', 'battery'),
+                                     entropy_schedules=FrozenMap({'cooling': EntropySchedule(0.1, 0.001)}))
+
+
+def test_prior_record_carries_the_entropy_schedule_only_when_configured():
+    with _workspace() as ws, _Rig(ws) as rig:
+        rig.ctx.cfg = _SCHEDULED_CFG
+        rig.baselines()
+        stage = _ready_prior(rig, 'cooling')
+        assert rig.selection(stage)['entropy_schedules'] == {
+            'config': {'cooling': {'start': 0.1, 'end': 0.001}},
+            'applied': {'agent_dc': {'start': 0.1, 'end': 0.001}}, 'note': None}
+        assert _seed_config(rig, stage, 1)['algo_args']['algo']['entropy_schedules'] == {
+            'agent_dc': {'start': 0.1, 'end': 0.001}}
+    with _workspace() as ws, _Rig(ws) as rig:
+        rig.baselines()
+        assert 'entropy_schedules' not in rig.selection(_ready_prior(rig, 'cooling'))
+
+
+def test_run_stages_refuses_a_stage_outside_the_scope_before_running_any():
+    ran = []
+    stand_ins = [SimpleNamespace(name=name, done=lambda ctx: False, run=lambda ctx, name=name: ran.append(name))
+                 for name in stage_names(_SCHEDULED_CFG)]
+    ctx = SimpleNamespace(cfg=_SCHEDULED_CFG, console=SimpleNamespace(info=lambda text: None))
+    for bounds in ({}, {'until_stage': 'prior-workload'}, {'from_stage': 'joint'}):
+        _expect_stop(lambda bounds=bounds: stages.run_stages(
+            ctx, stand_ins, **{'from_stage': None, 'until_stage': None, **bounds}), 'Pass --until-stage prior-cooling')
+    assert ran == []
+    stages.run_stages(ctx, stand_ins, from_stage=None, until_stage='prior-cooling')
+    assert ran == ['preflight', 'baselines', 'prior-cooling']
 
 
 if __name__ == '__main__':
